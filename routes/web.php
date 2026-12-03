@@ -180,6 +180,7 @@ Route::middleware('frweb.auth')->group(function () {
         Route::get('/clients/{username}/diagnostics', [ClientController::class, 'diagnostics']);
         Route::post('/clients/save', [ClientController::class, 'save']);
         Route::post('/clients/bulk', [ClientController::class, 'bulk']);
+        Route::post('/clients/bulk-purge', [ClientController::class, 'bulkPurge'])->middleware('recent-auth');
         Route::post('/clients/{username}/suspension', [ClientController::class, 'suspension'])->middleware('recent-auth');
         Route::post('/clients/{username}/delete', [ClientController::class, 'delete']);
         Route::post('/clients/{username}/device', [ClientController::class, 'device']);

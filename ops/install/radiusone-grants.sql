@@ -38,7 +38,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`billing_invoices` TO `radiuson
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`notification_jobs` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`radreply` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`job_runs` TO `radiusone_portal`@`localhost`;
-GRANT SELECT, INSERT, UPDATE ON `radius`.`nas_snmp` TO `radiusone_portal`@`localhost`;
+GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`nas_snmp` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`access_policies` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`billing_invoice_items` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, DELETE ON `radius`.`customer_identity_history` TO `radiusone_portal`@`localhost`;
@@ -62,8 +62,8 @@ GRANT SELECT (`reply`, `authdate`, `username`), UPDATE (`username`), DELETE ON `
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`radgroupreply` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, UPDATE, DELETE ON `radius`.`access_auth_events` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE ON `radius`.`notification_events` TO `radiusone_portal`@`localhost`;
-GRANT SELECT, INSERT, UPDATE ON `radius`.`nas` TO `radiusone_portal`@`localhost`;
-GRANT SELECT, INSERT, UPDATE ON `radius`.`nas_metadata` TO `radiusone_portal`@`localhost`;
+GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`nas` TO `radiusone_portal`@`localhost`;
+GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`nas_metadata` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`radgroupcheck` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, INSERT, UPDATE, DELETE ON `radius`.`nas_snmp_samples` TO `radiusone_portal`@`localhost`;
 GRANT SELECT, DELETE ON `radius`.`address_assignments` TO `radiusone_portal`@`localhost`;

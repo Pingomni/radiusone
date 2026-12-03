@@ -189,7 +189,49 @@ final class NasRepository
                 // Saved again meanwhile: the next restart picks it up.
             }
         }
+        self::removeDeletedNas();
         return $recorded;
+    }
+
+    /** Deleted routers that FreeRADIUS no longer has (it started after the delete) leave the database, with their SNMP settings and samples. */
+    private static function removeDeletedNas(): void
+    {
+        $removable = 'pending_delete=1 AND applied_revision=config_revision';
+        foreach (Db::select("SELECT nas_id FROM nas_metadata WHERE {$removable}") as $row) {
+            $id = (int) $row['nas_id'];
+            try {
+                self::withNasLock($id, static fn () => self::removeNasLocked($id, $removable));
+            } catch (\PDOException $e) {
+                Diagnostics::report($e);
+            } catch (RuntimeException) {
+                // A network operation is active on it: the next run removes it.
+            }
+        }
+    }
+
+    private static function removeNasLocked(int $id, string $removable): void
+    {
+        $pdo = Db::pdo();
+        $pdo->beginTransaction();
+        try {
+            // Saving the router again brings it back, so look once more under the lock.
+            if (Db::row("SELECT nas_id FROM nas_metadata WHERE nas_id=? AND {$removable} FOR UPDATE", [$id])) {
+                foreach (['nas_snmp_samples', 'nas_snmp_health_samples', 'nas_snmp_temperature_samples', 'nas_snmp', 'nas_metadata'] as $table) {
+                    if (Db::value('SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?', [$table])) {
+                        Db::exec("DELETE FROM {$table} WHERE nas_id=?", [$id]);
+                    }
+                }
+                Db::exec('DELETE FROM nas WHERE id=?', [$id]);
+            }
+            $pdo->commit();
+            SubscriberPolicy::releaseLocks();
+        } catch (\Throwable $e) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+                SubscriberPolicy::releaseLocks();
+            }
+            throw $e;
+        }
     }
 
     /** Whether migration 028 (nas_metadata.api_enabled) is applied. */

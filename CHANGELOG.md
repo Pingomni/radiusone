@@ -4,6 +4,11 @@ RadiusOne follows [semantic versioning](https://semver.org): **major** for chang
 upgrading, **minor** for new features, **patch** for fixes. The version is in the `VERSION` file and shows in
 the portal's sidebar and under Settings → System information.
 
+## 3.2.1 (2026-12-03)
+
+- Routers: a deleted router now leaves the list. It shows Removal pending until FreeRADIUS restarts (Monitoring → RADIUS server → Restart), and within a minute after that it is removed with its SNMP settings and samples. Before, it stayed in the list for good as Removed, with no way to delete it; those are removed too. Session history is kept. Updating applies the database permissions this needs.
+- Clients: bulk Delete permanently. Under Clients → Archived, select the clients and choose Bulk actions → Delete permanently. It asks for your password and a typed confirmation; a client with an open session is skipped and named, and the others are deleted.
+
 ## 3.2.0 (2026-11-25)
 
 - Clients: a traffic history on the Overview tab. Download and upload speed over the last 24 hours or 7 days, recorded every five minutes from RADIUS accounting and kept eight days, with the latest speed and the data used in the legend and the exact values on hover. History starts when this version is installed. Database migration 043 adds the usage_traffic table.

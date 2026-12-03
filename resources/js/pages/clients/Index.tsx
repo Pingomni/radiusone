@@ -157,6 +157,8 @@ export default function Clients({ filters, counts, plans, nasOptions, result }: 
     const bulkActions: Option[] = [
         ...(can('clients.manage') ? [{ value: 'suspend', label: 'Suspend' }, { value: 'disable', label: 'Disable' }] : []),
         ...(can('danger.delete') ? [{ value: 'archive', label: 'Archive' }] : []),
+        // Only archived clients can be deleted, so it is offered where they are listed.
+        ...(can('danger.delete') && filters.status === 'archived' ? [{ value: 'purge', label: 'Delete permanently' }] : []),
     ];
     const bulk = bulkActions.length > 0;
     const allOnPage = result.rows.length > 0 && result.rows.every((r) => selected.includes(r.username));
@@ -275,6 +277,17 @@ export default function Clients({ filters, counts, plans, nasOptions, result }: 
                                         className="bulk-actions"
                                         onSubmit={async (event) => {
                                             event.preventDefault();
+                                            if (action === 'purge') {
+                                                const count = `${selected.length} ${selected.length === 1 ? 'client' : 'clients'}`;
+                                                const sure = await ask({
+                                                    title: `Delete ${count} permanently?`,
+                                                    message: 'Everything about them is removed: profiles, invoices and payments, contracts, documents, notifications and session history. This cannot be undone. Their usernames become free again.',
+                                                    confirmLabel: 'Delete permanently',
+                                                    typeToConfirm: `delete ${selected.length}`,
+                                                });
+                                                if (sure) router.post('/clients/bulk-purge', { clients: selected }, { onSuccess: () => setSelected([]) });
+                                                return;
+                                            }
                                             const ok = await ask({ title: 'Apply to the selected clients?', message: `${action ? bulkActions.find((o) => o.value === action)?.label : 'The action'} for ${selected.length} ${selected.length === 1 ? 'client' : 'clients'}.`, confirmLabel: 'Apply' });
                                             if (ok) router.post('/clients/bulk', { bulk_action: action, clients: selected }, { onSuccess: () => setSelected([]) });
                                         }}

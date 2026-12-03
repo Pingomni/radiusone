@@ -48,7 +48,7 @@ final class NasController extends Controller
                     'ip' => (string) $r['nasname'],
                     'vendor' => Nas::vendorLabel((string) ($r['vendor'] ?: $r['type'])),
                     'enabled' => (bool) $r['enabled'],
-                    'update' => $deployed ? Present::tag($r['pending_delete'] ? 'Removed' : 'Up to date', null) : Present::tag('Waiting for update', 'warning'),
+                    'update' => $deployed ? Present::tag($r['pending_delete'] ? 'Removed' : 'Up to date', null) : Present::tag($r['pending_delete'] ? 'Removal pending' : 'Waiting for update', 'warning'),
                     'disconnect' => $deployed && $r['enabled'] ? Present::nasDisconnect($r) : null,
                     'online' => (int) $r['online_users'],
                     'snmp' => $snmp === null ? null : self::snmpTag((int) $r['id'], $snmp[(int) $r['id']] ?? null, $manage),
@@ -331,7 +331,7 @@ final class NasController extends Controller
             return $this->fail($e->getMessage(), '/nas');
         }
         Audit::log('delete', 'nas', $id, $before);
-        return $this->ok('/nas', 'NAS removed. Its requests stop being accepted after the next FreeRADIUS restart (Monitoring → RADIUS server).');
+        return $this->ok('/nas', 'Router marked for removal. Restart FreeRADIUS (Monitoring → RADIUS server → Restart): its requests are then rejected, and it leaves this list within a minute.');
     }
 
     public function snmpSave(Request $request, string $id): RedirectResponse

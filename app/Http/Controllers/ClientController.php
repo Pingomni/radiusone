@@ -521,10 +521,42 @@ final class ClientController extends Controller
     {
         Auth::requireCan('danger.delete');
         try {
-            $files = RadiusRepository::purgeClient($username);
+            self::purgeOne($username);
         } catch (RuntimeException $e) {
             return $this->fail($e->getMessage(), '/clients?status=archived');
         }
+        return $this->ok('/clients?status=archived', "Client {$username} deleted permanently. The username can be used again.");
+    }
+
+    /** The selected archived clients removed for good; one that cannot be deleted does not stop the others. */
+    public function bulkPurge(Request $request): RedirectResponse
+    {
+        Auth::requireCan('danger.delete');
+        $usernames = array_values(array_unique(array_filter(array_map('strval', (array) $request->input('clients', [])), static fn (string $u) => $u !== '')));
+        if (!$usernames) {
+            return $this->fail('Select at least one client.', '/clients?status=archived');
+        }
+        $deleted = 0;
+        $errors = [];
+        foreach ($usernames as $username) {
+            try {
+                self::purgeOne($username);
+                $deleted++;
+            } catch (Throwable $e) {
+                if (!$e instanceof RuntimeException || $e instanceof \PDOException) {
+                    Diagnostics::report($e);
+                }
+                $errors[] = $username . ': ' . mb_substr($e->getMessage(), 0, 90);
+            }
+        }
+        $failed = count($errors);
+        $message = "{$deleted} client(s) deleted permanently." . ($failed ? " {$failed} not deleted: " . implode('; ', array_slice($errors, 0, 3)) . ($failed > 3 ? '; …' : '') : '');
+        return $deleted ? $this->ok('/clients?status=archived', $message) : $this->fail($message, '/clients?status=archived');
+    }
+
+    private static function purgeOne(string $username): void
+    {
+        $files = RadiusRepository::purgeClient($username);
         foreach ($files as $file) {
             if (is_file($file) && !@unlink($file)) {
                 Diagnostics::report(new RuntimeException('Could not remove a deleted client\'s document file.'));
@@ -532,7 +564,6 @@ final class ClientController extends Controller
         }
         // Only the username stays, in the audit log: who deleted whom, and when.
         Audit::log('delete', 'client', $username, null, ['documents' => count($files)]);
-        return $this->ok('/clients?status=archived', "Client {$username} deleted permanently. The username can be used again.");
     }
 
     public function disconnect(Request $request, string $username): RedirectResponse
