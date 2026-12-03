@@ -100,6 +100,7 @@ const SECTIONS: [key: string, label: string, href: string, icon: string, hint: s
     ['pay', 'Pay page', '/settings?tab=pay', 'billing', 'Online payments through POK'],
     ['regional', 'Regional', '/settings?tab=regional', 'calendar', 'Time zone and currency'],
     ['backups', 'Backups', '/settings?tab=backups', 'server', 'Encrypted remote copies'],
+    ['domain', 'Address & SSL', '/settings?tab=domain', 'lock', 'The portal\'s address and certificate'],
     ['firewall', 'Firewall', '/settings?tab=firewall', 'shield', 'This server\'s firewall rules'],
     ['retention', 'Data retention', '/settings?tab=retention', 'logs', 'Session and login records'],
     ['license', 'License', '/settings?tab=license', 'lock', 'RadiusOne Pro key'],

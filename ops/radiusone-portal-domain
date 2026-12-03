@@ -1,0 +1,366 @@
+#!/usr/bin/python3 -I
+"""Root's side of Settings -> Address & SSL (App\\Support\\PortalDomain). Installed by ops/radiusone-postinstall as
+/usr/local/sbin/radiusone-portal-domain. It is not in the sudoers rule: www-data only leaves a request, which
+radiusone-portal-domain.path picks up.
+    radiusone-portal-domain apply     do what the request asks: the certificate, the nginx site, APP_URL
+    radiusone-portal-domain detect    note for the portal whether this server's nginx site can be managed
+The request is JSON: {"host", "method": "letsencrypt" | "own", "redirect": bool, "certificate", "key"}. Everything in
+it is checked again here. The site and .env are only changed once the certificate is there; if nginx refuses the
+result, or the portal does not answer on the new address, both are put back.
+"""
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+APP = '/opt/radiusone'
+DATA = '/var/lib/radiusone'
+NGINX = '/etc/nginx'
+LETSENCRYPT = '/etc/letsencrypt/live'
+OWN_CERTS = '/etc/ssl/radiusone/hosts'
+REQUEST = DATA + '/portal-domain/request'
+STATUS_DIR = DATA + '/portal-domain-status'
+SITE = NGINX + '/sites-available/radiusone'
+REDIRECT = NGINX + '/sites-available/radiusone-redirect'
+REDIRECT_LINK = NGINX + '/sites-enabled/radiusone-redirect'
+
+HOST = re.compile(r'(?=.{4,253}\Z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z')
+ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'HOME': '/root'}
+
+
+class Problem(Exception):
+    """Something to tell the administrator."""
+
+
+def run(args, timeout=60, stdin=None):
+    try:
+        done = subprocess.run(args, input=stdin, capture_output=True, text=True, timeout=timeout, env=ENV)
+    except subprocess.TimeoutExpired:
+        raise Problem(args[0] + ' did not finish in time.')
+    except FileNotFoundError:
+        raise Problem(args[0] + ' is not installed.')
+    return done.returncode, (done.stdout + done.stderr).strip()
+
+
+def write(path, text, mode, group=None):
+    """Atomically, in a folder only root writes."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.portal-domain.')
+    try:
+        with os.fdopen(fd, 'w') as out:
+            out.write(text)
+            os.fchmod(out.fileno(), mode)
+            if group:
+                import grp
+                os.fchown(out.fileno(), 0, grp.getgrnam(group).gr_gid)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def status(state, message, host=''):
+    body = json.dumps({'state': state, 'message': message[:1500], 'host': host, 'at': int(time.time())})
+    write(STATUS_DIR + '/status.json', body, 0o640, 'www-data')
+
+
+# ---------------------------------------------------------------------------------------------- nginx site
+
+def blocks(text):
+    """(start, end) of each top-level server { } block. Comments are blanked first, so they cannot confuse it."""
+    plain = re.sub(r'#[^\n]*', lambda m: ' ' * len(m.group()), text)
+    found, at = [], 0
+    while True:
+        m = re.compile(r'(?m)^[ \t]*server\s*\{').search(plain, at)
+        if not m:
+            return plain, found
+        depth, i = 0, m.end() - 1
+        while i < len(plain):
+            depth += {'{': 1, '}': -1}.get(plain[i], 0)
+            i += 1
+            if depth == 0:
+                break
+        if depth:
+            raise Problem('The nginx site has unbalanced braces.')
+        found.append((m.start(), i))
+        at = i
+
+
+def https_block(text):
+    """The one HTTPS server block and where its server_name, certificate and key values are."""
+    plain, found = blocks(text)
+    secure = [b for b in found if re.search(r'(?m)^\s*listen\s+[^;]*\b443\b[^;]*\bssl\b', plain[b[0]:b[1]])]
+    if len(secure) != 1:
+        raise Problem('Its nginx site (%s) has %s HTTPS server blocks; exactly one is needed.' % (SITE, len(secure) or 'no'))
+    spans = {}
+    for name in ('server_name', 'ssl_certificate', 'ssl_certificate_key'):
+        hits = list(re.compile(r'(?m)^[ \t]*' + name + r'[ \t]+([^;{}]+);').finditer(plain, *secure[0]))
+        if len(hits) != 1:
+            raise Problem('Its nginx site (%s) does not have exactly one %s.' % (SITE, name))
+        spans[name] = hits[0].span(1)
+    return spans
+
+
+def site_values(text):
+    return {name: text[a:b].strip() for name, (a, b) in https_block(text).items()}
+
+
+def new_site(text, host, cert, key):
+    spans = https_block(text)
+    names = site_values(text)['server_name'].split()
+    values = {'server_name': host + (' _' if '_' in names else ''), 'ssl_certificate': cert, 'ssl_certificate_key': key}
+    for name in sorted(spans, key=lambda n: -spans[n][0]):
+        a, b = spans[name]
+        text = text[:a] + values[name] + text[b:]
+    return text
+
+
+def read(path):
+    with open(path) as f:
+        return f.read()
+
+
+def supported():
+    try:
+        if not os.path.isfile(SITE):
+            raise Problem('There is no nginx site ' + SITE + '.')
+        site_values(read(SITE))
+        if not re.search(r'(?m)^APP_URL=', read(APP + '/.env')):
+            raise Problem('There is no APP_URL in ' + APP + '/.env.')
+        return True, ''
+    except Problem as e:
+        return False, str(e)
+
+
+def detect():
+    ok, reason = supported()
+    write(STATUS_DIR + '/host.json', json.dumps({'supported': ok, 'reason': reason}), 0o640, 'www-data')
+
+
+# ---------------------------------------------------------------------------------------------- certificates
+
+def lets_encrypt(host):
+    cert, key = '%s/%s/fullchain.pem' % (LETSENCRYPT, host), '%s/%s/privkey.pem' % (LETSENCRYPT, host)
+    code, out = run(['certbot', 'certonly', '--webroot', '-w', APP + '/public', '--cert-name', host, '-d', host, '--agree-tos', '-n',
+                     '--register-unsafely-without-email', '--keep-until-expiring', '--deploy-hook', 'systemctl reload nginx'], 300)
+    if code or not os.path.exists(cert):
+        detail = ' '.join(re.findall(r'(?m)^\s*(?:Detail|Hint):.*', out)) or ' '.join(out.splitlines()[-3:])
+        raise Problem("Let's Encrypt gave no certificate for %s. Its DNS name must point at this server, with port 80 open from the internet. Nothing was changed. %s"
+                      % (host, re.sub(r'\s+', ' ', detail)[:700]))
+    return cert, key
+
+
+def install_certbot():
+    try:
+        run(['certbot', '--version'])
+    except Problem:
+        code, _ = run(['apt-get', 'install', '-y', '-q', '--no-install-recommends', 'certbot'], 300)
+        if code:
+            raise Problem('certbot could not be installed. Run sudo apt install certbot on the server, then try again.')
+
+
+def check_pair(host, cert, key):
+    """The certificate and key files, as openssl sees them: a pair, for this name, in date."""
+    if run(['openssl', 'x509', '-in', cert, '-noout'])[0]:
+        raise Problem('The certificate is not a PEM certificate.')
+    code, public = run(['openssl', 'pkey', '-in', key, '-passin', 'pass:', '-pubout'])
+    if code:
+        raise Problem('The private key is not a PEM key without a passphrase.')
+    code, of_cert = run(['openssl', 'x509', '-in', cert, '-noout', '-pubkey'])
+    if code or of_cert != public:
+        raise Problem('The private key does not belong to the certificate (the server certificate must come first).')
+    if 'does match' not in run(['openssl', 'x509', '-in', cert, '-noout', '-checkhost', host])[1]:
+        raise Problem('The certificate is not for ' + host + '.')
+    if run(['openssl', 'x509', '-in', cert, '-noout', '-checkend', '0'])[0]:
+        raise Problem('The certificate has expired.')
+
+
+def own_certificate(host, certificate, key):
+    if not certificate.lstrip().startswith('-----BEGIN CERTIFICATE-----'):
+        raise Problem('Paste the certificate in PEM form, the server certificate first.')
+    os.makedirs(OWN_CERTS, 0o700, exist_ok=True)
+    # A new folder each time: the files in use stay as they are until nginx has accepted the new ones.
+    folder = tempfile.mkdtemp(dir=OWN_CERTS, prefix=host + '.')
+    cert_file, key_file = folder + '/fullchain.pem', folder + '/privkey.pem'
+    try:
+        write(cert_file, certificate.strip() + '\n', 0o644)
+        write(key_file, key.strip() + '\n', 0o600)
+        check_pair(host, cert_file, key_file)
+    except BaseException:
+        drop_own(cert_file)
+        raise
+    return cert_file, key_file
+
+
+def drop_own(cert_file):
+    folder = os.path.dirname(cert_file)
+    if os.path.dirname(folder) == OWN_CERTS:
+        for name in ('fullchain.pem', 'privkey.pem'):
+            if os.path.exists(folder + '/' + name):
+                os.unlink(folder + '/' + name)
+        os.rmdir(folder)
+
+
+# ---------------------------------------------------------------------------------------------- the change
+
+def env_text(text, old, host):
+    text = re.sub(r'(?m)^APP_URL=.*$', lambda m: 'APP_URL=https://' + host, text)
+    # A cookie domain tied to the old name would end every sign-in.
+    return re.sub(r'(?m)^SESSION_DOMAIN=(["\']?)\.?%s\1[ \t]*$' % re.escape(old), 'SESSION_DOMAIN=' + host, text) if old else text
+
+
+def write_env(text):
+    """In place: .env keeps its owner and mode."""
+    fd = os.open(APP + '/.env', os.O_WRONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'w') as out:
+        out.truncate(0)
+        out.write(text)
+
+
+def reload():
+    code, out = run(['nginx', '-t'])
+    if code:
+        raise Problem('nginx refused the new site: ' + ' '.join(out.splitlines()[-3:])[:500])
+    code, out = run(['systemctl', 'reload', 'nginx'])
+    if code:
+        raise Problem('nginx could not be reloaded: ' + out[:300])
+
+
+def clear_caches():
+    run(['runuser', '-u', 'www-data', '--', 'php', APP + '/artisan', 'optimize:clear'], 120)
+
+
+def answers(host):
+    code = ''
+    for _ in range(5):
+        time.sleep(1)
+        code = run(['curl', '-sk', '-o', '/dev/null', '-m', '10', '-w', '%{http_code}', '--resolve', host + ':443:127.0.0.1', 'https://' + host + '/login'])[1]
+        if code in ('200', '302'):
+            return
+    raise Problem('the portal did not answer on https://%s (HTTP %s)' % (host, code))
+
+
+def redirect_site(old, host, cert, key):
+    return ('# RadiusOne: the former portal address leads to the new one (Settings -> Address & SSL).\n'
+            'server {\n    listen 443 ssl;\n    listen [::]:443 ssl;\n    server_name %s;\n    ssl_certificate %s;\n    ssl_certificate_key %s;\n'
+            '    return 301 https://%s$request_uri;\n}\n' % (old, cert, key, host))
+
+
+def put_back(path, text):
+    if text is None:
+        if os.path.lexists(path):
+            os.unlink(path)
+    else:
+        write(path, text, 0o644)
+
+
+def switch(host, cert, key, redirect):
+    site, env = read(SITE), read(APP + '/.env')
+    before_redirect = read(REDIRECT) if os.path.isfile(REDIRECT) else None
+    linked = os.path.lexists(REDIRECT_LINK)
+    now = site_values(site)
+    url = re.search(r'(?m)^APP_URL=["\']?https?://([^/"\'\s:]+)', env)
+    old = url.group(1).lower() if url else ''
+    try:
+        write(SITE, new_site(site, host, cert, key), stat.S_IMODE(os.stat(SITE).st_mode))
+        if old != host:
+            # Only a name with its own certificate can lead on; from an IP address browsers would warn anyway.
+            if redirect and HOST.match(old):
+                write(REDIRECT, redirect_site(old, host, now['ssl_certificate'], now['ssl_certificate_key']), 0o644)
+                if not linked:
+                    os.symlink(REDIRECT, REDIRECT_LINK)
+            else:
+                put_back(REDIRECT_LINK, None)
+                put_back(REDIRECT, None)
+        reload()
+        write_env(env_text(env, old, host))
+        clear_caches()
+        answers(host)
+    except BaseException as e:
+        write(SITE, site, stat.S_IMODE(os.stat(SITE).st_mode))
+        put_back(REDIRECT, before_redirect)
+        if linked and not os.path.lexists(REDIRECT_LINK):
+            os.symlink(REDIRECT, REDIRECT_LINK)
+        elif not linked:
+            put_back(REDIRECT_LINK, None)
+        write_env(env)
+        run(['systemctl', 'reload', 'nginx'])
+        clear_caches()
+        raise Problem('The previous address was put back: %s' % e)
+
+
+def take_request():
+    """The request, read once and removed; www-data wrote it, so no link is followed and its size is limited."""
+    try:
+        fd = os.open(REQUEST, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise Problem('The request is not a file.')
+            raw = f.read(200001)
+    except OSError:
+        raise Problem('The request could not be read.')
+    finally:
+        try:
+            os.unlink(REQUEST)
+        except OSError:
+            pass
+    try:
+        request = json.loads(raw) if len(raw) <= 200000 else None
+    except ValueError:
+        request = None
+    if not isinstance(request, dict):
+        raise Problem('The request is not valid.')
+    return request
+
+
+def apply():
+    host = ''
+    try:
+        request = take_request()
+        asked = request.get('host')
+        if not isinstance(asked, str) or not HOST.match(asked):
+            raise Problem('The address is not a domain name.')
+        host = asked
+        ok, reason = supported()
+        if not ok:
+            raise Problem('This server is set up differently, so its address cannot be changed from here. ' + reason)
+        if request.get('method') == 'letsencrypt':
+            status('running', "Asking Let's Encrypt for a certificate for %s." % host, host)
+            install_certbot()
+            cert, key = lets_encrypt(host)
+        elif request.get('method') == 'own' and isinstance(request.get('certificate'), str) and isinstance(request.get('key'), str):
+            status('running', 'Checking the certificate.', host)
+            cert, key = own_certificate(host, request['certificate'], request['key'])
+        else:
+            raise Problem('The request is not valid.')
+        status('running', 'Switching the portal to https://%s.' % host, host)
+        try:
+            switch(host, cert, key, request.get('redirect') is True)
+        except BaseException:
+            drop_own(cert)
+            raise
+        status('done', 'The portal is on https://%s.' % host, host)
+    except Problem as e:
+        status('failed', str(e), host)
+    except Exception as e:
+        status('failed', 'Unexpected error: %s' % e, host)
+        raise
+    finally:
+        detect()
+
+
+if __name__ == '__main__':
+    if os.geteuid() != 0:
+        sys.exit('Run as root.')
+    os.umask(0o022)
+    action = sys.argv[1] if len(sys.argv) == 2 else ''
+    if action == 'apply':
+        apply()
+    elif action == 'detect':
+        detect()
+    else:
+        sys.exit('Usage: radiusone-portal-domain apply|detect')

@@ -1,0 +1,10 @@
+[Unit]
+Description=RadiusOne: change the portal's address or certificate (asked for in the portal)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# root: gets the certificate and changes the nginx site and APP_URL. Progress: /var/lib/radiusone/portal-domain-status.
+ExecStart=/usr/local/sbin/radiusone-portal-domain apply
+TimeoutStartSec=900

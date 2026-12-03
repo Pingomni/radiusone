@@ -15,6 +15,7 @@ use App\Http\Controllers\OnuController;
 use App\Http\Controllers\OperationsController;
 use App\Http\Controllers\PayController;
 use App\Http\Controllers\PaymentController;
+use App\Http\Controllers\PortalDomainController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\ReportsController;
 use App\Http\Controllers\SearchController;
@@ -90,6 +91,7 @@ Route::middleware('frweb.auth')->group(function () {
         // The update buttons post here; a browser left on these addresses (a reload, Back, a reopened tab after the
         // update) lands on Settings instead of an error.
         Route::get('/settings/update/{action}', static fn () => redirect('/settings'))->whereIn('action', ['check', 'start', 'move']);
+        Route::get('/settings/domain/status', [PortalDomainController::class, 'status']);
         Route::get('/settings/firewall/status', [FirewallController::class, 'status']);
         Route::post('/settings/firewall/confirm', [FirewallController::class, 'confirm']);
         Route::middleware('recent-auth')->prefix('/settings/firewall')->group(function () {
@@ -108,6 +110,7 @@ Route::middleware('frweb.auth')->group(function () {
             Route::post('/settings/license', [SettingsController::class, 'saveLicense']);
             Route::post('/settings/retention', [SettingsController::class, 'saveRetention']);
             Route::post('/settings/currency', [SettingsController::class, 'saveCurrency']);
+            Route::post('/settings/domain', [PortalDomainController::class, 'save']);
             Route::post('/settings/timezone', [SettingsController::class, 'saveTimezone']);
             Route::post('/settings/update/start', [SoftwareUpdateController::class, 'start']);
             Route::post('/settings/update/move', [SoftwareUpdateController::class, 'move']);

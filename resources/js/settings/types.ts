@@ -125,6 +125,14 @@ export type License = {
     registerUrl: string;
 };
 
+/** Settings → Address & SSL (PortalDomainController::props). */
+export type PortalDomain = {
+    host: string;
+    certificate: { issuer: string; expires: string; days: number; covers: boolean } | null;
+    problem: string;
+    status: { state: 'none' | 'running' | 'done' | 'failed'; message: string; host: string };
+};
+
 export type FirewallRule = {
     id: number;
     position: number;

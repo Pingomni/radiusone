@@ -1,0 +1,10 @@
+[Unit]
+Description=RadiusOne: watch for a portal address or certificate change (Settings → Address & SSL)
+
+[Path]
+# The portal (www-data) creates this file; radiusone-portal-domain removes it as it starts.
+PathExists=/var/lib/radiusone/portal-domain/request
+Unit=radiusone-portal-domain.service
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,10 @@ RadiusOne follows [semantic versioning](https://semver.org): **major** for chang
 upgrading, **minor** for new features, **patch** for fixes. The version is in the `VERSION` file and shows in
 the portal's sidebar and under Settings → System information.
 
+## 3.3.0 (2026-12-03)
+
+- Settings → Address & SSL: change the portal's address and its certificate from the portal. The page shows the certificate in use and when it expires. Choose Let's Encrypt (free, renews by itself; port 80 must be open from the internet) or paste your own certificate and key. The old address can lead to the new one. Point the new name's DNS record at the server first. If the certificate cannot be had, nothing changes; if the portal does not answer on the new address, the previous one is put back. Everyone signs in again on a new address; RADIUS is not affected. It needs the nginx site install.sh writes; on a server set up differently the page says so.
+
 ## 3.2.1 (2026-12-03)
 
 - Routers: a deleted router now leaves the list. It shows Removal pending until FreeRADIUS restarts (Monitoring → RADIUS server → Restart), and within a minute after that it is removed with its SNMP settings and samples. Before, it stayed in the list for good as Removed, with no way to delete it; those are removed too. Session history is kept. Updating applies the database permissions this needs.

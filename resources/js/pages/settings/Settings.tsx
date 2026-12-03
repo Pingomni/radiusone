@@ -5,6 +5,7 @@ import { BrandingTab } from '@/settings/BrandingTab';
 import { ContractsTab } from '@/settings/ContractsTab';
 import { DocumentsTab } from '@/settings/DocumentsTab';
 import { PayTab } from '@/settings/PayTab';
+import { DomainTab } from '@/settings/DomainTab';
 import { FirewallTab } from '@/settings/FirewallTab';
 import { LicenseTab } from '@/settings/LicenseTab';
 import { NotificationsTab } from '@/settings/NotificationsTab';
@@ -12,10 +13,10 @@ import { OverviewTab } from '@/settings/OverviewTab';
 import { RegionalTab } from '@/settings/RegionalTab';
 import { RetentionTab } from '@/settings/RetentionTab';
 import { UsersTab } from '@/settings/UsersTab';
-import type { Backups, Branding, ContractSettings, Documents, PaySettings, Firewall, License, Notifications, Operator, Overview, Regional, Retention, SoftwareUpdate } from '@/settings/types';
+import type { Backups, Branding, ContractSettings, Documents, PaySettings, PortalDomain, Firewall, License, Notifications, Operator, Overview, Regional, Retention, SoftwareUpdate } from '@/settings/types';
 
-export default function Settings({ tab, overview, update, users, usersSummary, roleDescriptions, branding, notifications, documents, contracts, pay, regional, retention, backups, firewall, license }: {
-    tab: 'overview' | 'users' | 'notifications' | 'branding' | 'documents' | 'contracts' | 'pay' | 'regional' | 'retention' | 'backups' | 'firewall' | 'license';
+export default function Settings({ tab, overview, update, users, usersSummary, roleDescriptions, branding, notifications, documents, contracts, pay, regional, retention, backups, domain, firewall, license }: {
+    tab: 'overview' | 'users' | 'notifications' | 'branding' | 'documents' | 'contracts' | 'pay' | 'regional' | 'retention' | 'backups' | 'domain' | 'firewall' | 'license';
     overview: Overview;
     update: SoftwareUpdate | null;
     users: Operator[] | null;
@@ -29,6 +30,7 @@ export default function Settings({ tab, overview, update, users, usersSummary, r
     regional: Regional | null;
     retention: Retention | null;
     backups: Backups | null;
+    domain: PortalDomain | null;
     firewall: Firewall | null;
     license: License | null;
 }) {
@@ -47,6 +49,7 @@ export default function Settings({ tab, overview, update, users, usersSummary, r
                     {tab === 'regional' && regional && <RegionalTab r={regional} />}
                     {tab === 'retention' && retention && <RetentionTab r={retention} />}
                     {tab === 'backups' && backups && <BackupsTab b={backups} />}
+                    {tab === 'domain' && domain && <DomainTab d={domain} />}
                     {tab === 'firewall' && firewall && <FirewallTab f={firewall} />}
                     {tab === 'license' && license && <LicenseTab l={license} />}
                 </div>
