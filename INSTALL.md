@@ -205,6 +205,7 @@ but has not been tested on a real router yet. DHCP (MAC) login is not finished y
 | 443 | TCP | browsers | the portal |
 | 1812 | UDP | your routers | RADIUS authentication |
 | 1813 | UDP | your routers | RADIUS accounting |
+| 2162 | UDP | your OLTs | SNMP traps, if you set them up |
 
 Outgoing, the server reaches your routers on UDP 3799 (disconnect/CoA), UDP 161 (SNMP, if set up) and
 TCP 8729 (RouterOS API, if switched on). MariaDB (3306) listens only on the server itself.
@@ -239,8 +240,8 @@ sudo systemctl start freeradius
 ## OLT and client mapping
 
 **OLT** in the menu reads a Huawei MA5800-X7 and shows each ONU's port, status, signal and last disconnect, and which client
-is on it. The portal **only reads** an OLT until you turn on **Allow changes from the portal** for it. Its SNMP client cannot
-send a change, and until then its telnet client can send only `display` commands and the lines needed to reach them.
+is on it. The portal **only reads** an OLT until you turn on **Allow changes from the portal** for it. Until then nothing is
+written over SNMP, and its telnet client can send only `display` commands and the lines needed to reach them.
 
 Before adding the OLT:
 
@@ -248,8 +249,12 @@ Before adding the OLT:
   in any ACL on the OLT.
 - **Use a read-only SNMP community.** On the OLT: `snmp-agent community read <name>` and
   `snmp-agent sys-info version v2c`. SNMP v3 is also supported.
-- **Telnet is optional, and not encrypted.** It gives the MACs behind each ONU, which is how clients are found
-  automatically. Use a user with few rights, and keep it on your management network.
+- **Add a read-write community too:** `snmp-agent community write <name>`. With SNMP v3 the same user is used, so it
+  needs write rights. See [What goes over SNMP](#what-goes-over-snmp).
+- **Telnet is not encrypted.** It gives the MACs behind each ONU, which is how clients are found automatically, and
+  everything SNMP cannot change. Keep it on your management network.
+
+The form needs all of them: the telnet port, username and password, and the SNMP port and both communities.
 
 Then use **OLT → New OLT** and press **Test connection**. The ONU list is read every 5 minutes, and the MAC table every 15.
 
@@ -260,19 +265,94 @@ configure on the OLT. After that:
   and traffic tables you choose. A client's **ONU** tab has the same, and links the new ONU to that client.
 - **An ONU's page** (click its serial number) shows its live state, signal, internet connection and LAN ports, and has
   **Restart**, **Turn off**, **Turn on**, the description, and **Remove from the OLT**.
+- **Presets:** on **New ONUs**, **Save as preset** keeps the mode, profiles, VLAN and traffic tables under a name; choosing a
+  preset fills the form for the next ONU of that kind.
+- **Reject new ONUs below (dBm)** (OLT → Edit): a new ONU is given a minute to come online; if it receives less light than
+  this, it is taken off the OLT again and the page says what it measured. Empty means no limit.
+- **Many ONUs at once:** tick ONUs in the **ONUs** list and use **Bulk actions** to restart them or turn them off or on (up to
+  200 at a time). One that cannot be changed does not stop the others.
+- **Move to another port** (an ONU's page → Manage): the ONU is removed and added on the other PON port of the same OLT with
+  the same profiles, internet settings and service ports. If the new port refuses it, it is put back as it was. An ONU whose
+  PPPoE password is set on the OLT cannot be moved this way, because the OLT does not give passwords back.
+- **PON outage alert:** when every ONU of a PON port is offline, or three or more that are at least half of the working ones
+  go offline within ten minutes, it shows on **Monitoring** and, with the **OLT problem** check on under Settings →
+  Notifications → Admin alerts, is sent with the port, the count and the probable cause (fibre or power).
 - Before any change the portal checks the serial number on the OLT, and every change is in the audit log with the commands sent.
-- The portal does not send `save`: check `display autosave configuration` on the OLT. If another system such as SmartOLT also
-  adds ONUs to the same OLT, use only one of them for that.
+- **Save config** (on the OLT's page) has the OLT write its running configuration to its own storage, so changes survive a
+  restart of the OLT. The portal does not save by itself after each change: use the button, or rely on the OLT's own
+  autosave (`display autosave configuration`).
+- **Add new ONUs automatically** (OLT → Edit, once the OLT has a preset): each minute the portal asks the OLT over SNMP
+  whether a new ONU is plugged in, and adds it with that preset, described as "New" and its serial number. The lowest
+  signal for a new ONU applies. One that cannot be added is noted in the OLT's history and tried again after an hour. Off
+  until a preset is chosen; anyone who can plug an ONU into your fibre then gets that preset's service.
+- **Turn off the ONU of a blocked client** (OLT → Edit, off by default): while every client linked to an ONU has no
+  service (disabled, suspended, archived, or expired on a plan with no restricted service) the portal turns the ONU off on
+  the OLT, and turns it on again within a minute of a client having service. It only undoes its own work: an ONU an
+  operator turned off stays off, and one an operator turned back on by hand is left on until the client has service
+  again. An expired client on a plan with restricted service keeps its ONU, so it can reach the payment page. Turning the
+  option off turns on again what the portal turned off.
+- **Name the ONU after its client** (OLT → Edit, off by default): an ONU whose name on the OLT is its client's ("Name
+  username", as the portal names an ONU added for a client, or the username alone) is renamed when the client is; an
+  address kept after the name stays. A name typed by hand is never changed, and one changed by hand stops following.
+- Both are in the OLT's history with the client and the reason. A change the OLT refuses is noted once and tried again
+  every ten minutes.
+- If another system such as SmartOLT also adds ONUs to the same OLT, use only one of them for that.
 
 **More from the OLT.** Its page also shows its software, uptime, power use and fan speeds, each port's optics and VLANs, its
 VLANs and profiles, and a history of what was done from the portal. With telnet on, the portal keeps a sealed copy of the
 OLT's configuration each day it changed (**Config backups**), and **Export MAC table** downloads the MAC table as a file.
+
+### What goes over SNMP
+
+These changes are one SNMP request each and take well under a second. If the OLT does not answer over SNMP, or it was
+saved before 3.4 and has no read-write community yet, the same changes go over telnet. Everything else (adding and removing ONUs, their internet
+settings, speeds, VLANs, restarting every ONU of a port, the terminal) is telnet only.
+
+| Change | Object (HUAWEI-XPON-MIB unless said) | OID | Value written |
+| --- | --- | --- | --- |
+| Restart an ONU | hwGponDeviceOntControlReset | 1.3.6.1.4.1.2011.6.128.1.1.2.46.1.2.*ifIndex*.*ONU* | 1 |
+| Turn an ONU off or on | hwGponDeviceOntControlActive | …2.46.1.1.*ifIndex*.*ONU* | 2 off, 1 on |
+| ONU description | hwGponDeviceOntDespt | …2.43.1.9.*ifIndex*.*ONU* | text |
+| An ONU's LAN port off or on | hwGponDeviceOntEthernetOperateStatus | …2.62.1.5.*ifIndex*.*ONU*.*port* | 2 off, 1 on |
+| Autofind on a PON port | hwGponDeviceOltControlAutofindOntEnable | …2.21.1.4.*ifIndex* | 1 on, 2 off |
+| A PON port off or on | ifAdminStatus (IF-MIB) | 1.3.6.1.2.1.2.2.1.7.*ifIndex* | 2 off, 1 on |
+
+*ifIndex* is the PON port's interface number, which the portal looks up in the OLT's own interface list (ifDescr). Before
+an ONU is changed the portal reads hwGponDeviceOntSn (…2.43.1.3) at that position and stops if the serial number is not the
+one it expects; after a change it reads the value back. The OLT refuses a value it already has, so an unchanged setting is
+not sent. **Test connection** checks the write community without changing anything. Checked on an MA5800-X7 with
+V100R018C00.
+
+### SNMP traps
+
+Without traps an ONU that goes offline shows at the next read, up to five minutes later. With traps the OLT tells the
+portal at once, and the portal reads that OLT's ONU list within seconds, so the list and the PON outage alert follow
+quickly. The portal listens on **UDP 2162** (`OLT_TRAP_PORT` in `.env` changes it); the trap is only a signal to read,
+nothing in it is stored. On the OLT, with this server's address and the read-only community:
+
+```
+snmp-agent trap enable standard
+snmp-agent target-host trap-paramsname radiusone v2c securityname <read-only community>
+snmp-agent target-host trap-hostname radiusone address <this server> udp-port 2162 trap-paramsname radiusone
+```
+
+The OLT must be able to reach this server on UDP 2162: allow it in any firewall between them, and under **Settings →
+Firewall** if that is on. A trap is accepted from an OLT's own address, or, for an OLT behind NAT, when it carries that
+OLT's read-only community. SNMP v1 and v2c traps are understood. The OLT's page shows when the last trap arrived.
 
 **How clients are linked** (see **OLT → Client mapping**):
 
 - **From the session:** when an online client's MAC is behind exactly one ONU, the client is linked to it.
 - **From the description:** when an ONU's description on the OLT matches a username, and only one ONU has it.
 - **By hand:** on the client's **ONU** tab, enter the serial number.
+
+**Check line.** A client's **Overview** opens with **Line**: one answer to why the customer has, or has not, internet,
+and what it rests on (account, session, ONU, signal, the other ONUs on the same PON port, drops in 24 hours). It tells a
+blocked or expired account, an ONU turned off, a PON outage, power off at the customer, a fibre cut, a weak signal, an
+unstable line, a rejected login and a router that is not dialling apart. It opens from the OLT's last read; **Check now**
+asks the OLT about that one ONU and adds its LAN ports. From there, and from the client's **ONU** tab, the ONU can be
+restarted or turned off and on, and a LAN port turned off or on, without opening the OLT's pages. When a client with an
+ONU is archived, its ONU tab offers **Remove from the OLT**.
 
 **Monitoring** shows a card for each OLT, and **Needs attention** lists a failed read, an OLT no longer being read, and a PON
 port with two or more ONUs that all went offline in the last 24 hours. A faulty card, a power input fault, a fan fault, a card at 75 °C or more, a card's CPU at 90 % or more, and an uplink that's down are listed too. The

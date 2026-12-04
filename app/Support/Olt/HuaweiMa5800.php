@@ -111,6 +111,48 @@ final class HuaweiMa5800
     }
 
     /**
+     * ONUs that are plugged in but not added (hwGponDeviceAutoFindOntInfoSn), by serial number: one small read, to know
+     * whether there is anything to add before logging in.
+     *
+     * @return list<string>
+     */
+    public static function readAutofind(Snmp $snmp): array
+    {
+        $serials = [];
+        foreach ($snmp->walk(self::BASE . '.48.1.2', 500) as $raw) {
+            $sn = is_string($raw) ? self::serial($raw) : '';
+            if (preg_match('/^[A-Z0-9]{12,16}$/D', $sn)) {
+                $serials[$sn] = true;
+            }
+        }
+        return array_map('strval', array_keys($serials));
+    }
+
+    /** The light one ONU receives right now, in dBm; null while it is offline or the OLT has no reading for it yet. */
+    public static function onuRx(Snmp $snmp, int $frame, int $slot, int $port, int $ont): ?float
+    {
+        $ifIndex = array_search([$frame, $slot, $port], self::ports($snmp->walk(self::IF_DESCR, 4000)), true);
+        if ($ifIndex === false) {
+            return null;
+        }
+        $run = self::BASE . '.' . self::COLUMNS['status'] . ".$ifIndex.$ont";
+        $rx = self::BASE . '.' . self::COLUMNS['rx_dbm'] . ".$ifIndex.$ont";
+        $got = $snmp->get([$run, $rx]);
+        return (int) ($got[$run] ?? 0) === 1 ? self::power($got[$rx] ?? null, 0) : null;
+    }
+
+    /**
+     * The PON ports among the OLT's interfaces (a walk of ifDescr).
+     *
+     * @param  array<string, mixed>  $descriptions
+     * @return array<int, array{int,int,int}> ifIndex => frame, slot, port
+     */
+    public static function ponPorts(array $descriptions): array
+    {
+        return self::ports($descriptions);
+    }
+
+    /**
      * @param  array<string, mixed>  $descriptions
      * @return array<int, array{int,int,int}> ifIndex => frame, slot, port
      */

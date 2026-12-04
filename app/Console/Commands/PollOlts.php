@@ -5,13 +5,15 @@ declare(strict_types=1);
 namespace App\Console\Commands;
 
 use App\Support\Db;
+use App\Support\Olt\OltAutoAdd;
+use App\Support\Olt\OltFollow;
 use App\Support\Olt\OltSync;
 use Throwable;
 
 final class PollOlts extends RadiusOneCommand
 {
     protected $signature = 'radiusone:poll-olts';
-    protected $description = 'Read ONUs from the OLTs that are due, and link clients to them. Never changes an OLT';
+    protected $description = 'Read ONUs from the OLTs that are due and link clients to them; add new ONUs on an OLT that has a preset chosen for that; turn off, turn on or rename ONUs that follow their client';
 
     public function handle(): int
     {
@@ -24,6 +26,10 @@ final class PollOlts extends RadiusOneCommand
             }
             try {
                 $summary = OltSync::due();
+                // Off unless an OLT has a preset chosen for it under Edit.
+                $summary += OltAutoAdd::run();
+                // Off unless an OLT has "Turn off the ONU of a blocked client" or "Name the ONU after its client" on.
+                $summary += OltFollow::run();
             } finally {
                 Db::value('SELECT RELEASE_LOCK(?)', [$lock]);
             }

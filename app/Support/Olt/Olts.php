@@ -72,21 +72,29 @@ final class Olts
             'snmp_version' => $version,
             'snmp_port' => self::port($input['snmp_port'] ?? 161, 'SNMP'),
             'snmp_community' => $secret('snmp_community', 'snmp_community', 'SNMP community'),
+            // SNMP (read and write) and telnet are both required: every OLT saved here has all three.
+            'snmp_write_enabled' => 1,
+            'snmp_write_community' => $secret('snmp_write_community', 'snmp_write_community', 'SNMP write community'),
             'v3_user' => trim((string) ($input['v3_user'] ?? '')),
             'v3_auth_protocol' => strtolower((string) (($input['v3_auth_protocol'] ?? '') ?: 'none')),
             'v3_auth_password' => $secret('v3_auth_password', 'v3_auth_password', 'Authentication password'),
             'v3_priv_protocol' => strtolower((string) (($input['v3_priv_protocol'] ?? '') ?: 'none')),
             'v3_priv_password' => $secret('v3_priv_password', 'v3_priv_password', 'Privacy password'),
             'v3_context' => trim((string) ($input['v3_context'] ?? '')),
-            'telnet_enabled' => empty($input['telnet_enabled']) ? 0 : 1,
+            'telnet_enabled' => 1,
             'telnet_port' => self::port($input['telnet_port'] ?? 23, 'Telnet'),
             'telnet_user' => $secret('telnet_user', 'telnet_user', 'Telnet user'),
             'telnet_password' => $secret('telnet_password', 'telnet_password', 'Telnet password'),
             'rx_warning' => self::level($input['rx_warning'] ?? ($stored['rx_warning'] ?? -27), 'weak'),
             'rx_critical' => self::level($input['rx_critical'] ?? ($stored['rx_critical'] ?? -30), 'very weak'),
+            'min_rx_authorize' => trim((string) ($input['min_rx_authorize'] ?? '')) === '' ? null : self::level($input['min_rx_authorize'], 'lowest for a new ONU'),
+            // Only one of this OLT's own presets; a new OLT has none yet.
+            'auto_preset_id' => $stored && OltPresets::available() && ($preset = Db::value('SELECT id FROM olt_presets WHERE id=? AND olt_id=?', [(int) ($input['auto_preset_id'] ?? 0), $stored['id']])) ? (int) $preset : null,
             'max_onus_per_pon' => self::maxOnus($input['max_onus_per_pon'] ?? ($stored['max_onus_per_pon'] ?? self::MAX_ONUS)),
-            // Changes go over telnet, so without telnet there is nothing to allow.
-            'manage_enabled' => empty($input['manage_enabled']) || empty($input['telnet_enabled']) ? 0 : 1,
+            'manage_enabled' => empty($input['manage_enabled']) ? 0 : 1,
+            // An ONU that follows its client (OltFollow): off unless turned on here.
+            'follow_block' => empty($input['follow_block']) ? 0 : 1,
+            'follow_name' => empty($input['follow_name']) ? 0 : 1,
         ];
         if ($values['rx_critical'] > $values['rx_warning']) {
             throw new RuntimeException('The "very weak" signal level must be lower than the "weak" one, for example -30 and -27.');
@@ -96,8 +104,12 @@ final class Olts
         } elseif (Secrets::reveal($values['snmp_community']) === '') {
             throw new RuntimeException('Enter the read-only SNMP community.');
         }
-        if ($values['telnet_enabled'] && (Secrets::reveal($values['telnet_user']) === '' || Secrets::reveal($values['telnet_password']) === '')) {
-            throw new RuntimeException('Telnet needs a user and a password. Turn it off to use SNMP only.');
+        // With SNMP v3 the OLT's own user writes; v1 and v2c need a community that may.
+        if ($version !== '3' && Secrets::reveal($values['snmp_write_community']) === '') {
+            throw new RuntimeException('Enter the SNMP read-write community.');
+        }
+        if (Secrets::reveal($values['telnet_user']) === '' || Secrets::reveal($values['telnet_password']) === '') {
+            throw new RuntimeException('Telnet needs a username and a password.');
         }
         return $values;
     }
@@ -177,6 +189,26 @@ final class Olts
     }
 
     /**
+     * For changes (HuaweiSnmpWrite): the write community, or with SNMP v3 the OLT's own user. A change is sent once:
+     * the OLT refuses a value it already has, so a repeat of one that arrived would look like a refusal.
+     *
+     * @param  array<string, mixed>  $olt
+     */
+    public static function snmpWrite(array $olt): Snmp
+    {
+        return new Snmp(
+            (string) $olt['host'],
+            $olt['snmp_version'] === '3' ? '' : Secrets::reveal($olt['snmp_write_community'] ?? ''),
+            (string) $olt['snmp_version'],
+            (int) $olt['snmp_port'],
+            5.0,
+            0,
+            20.0,
+            $olt['snmp_version'] === '3' ? self::usm($olt) : [],
+        );
+    }
+
+    /**
      * @param  array<string, mixed>  $olt
      */
     public static function cli(array $olt, float $budget = 240.0): OltCli
@@ -185,7 +217,8 @@ final class Olts
     }
 
     /**
-     * Tries the saved settings: reads the system name over SNMP and logs in over telnet.
+     * Tries the saved settings: reads the system name over SNMP, checks that SNMP may write (nothing is changed) and
+     * logs in over telnet.
      *
      * @param  array<string, mixed>  $olt
      * @return array{ok:bool,lines:list<string>}
@@ -209,6 +242,15 @@ final class Olts
         } catch (RuntimeException $e) {
             $ok = false;
             $lines[] = 'SNMP failed: ' . $e->getMessage();
+        }
+        if (!empty($olt['snmp_write_enabled'])) {
+            try {
+                HuaweiSnmpWrite::for($olt)->check();
+                $lines[] = 'SNMP write works.';
+            } catch (RuntimeException $e) {
+                $ok = false;
+                $lines[] = 'SNMP write failed: ' . $e->getMessage();
+            }
         }
         if ($olt['telnet_enabled']) {
             try {

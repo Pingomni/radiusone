@@ -6,6 +6,7 @@ namespace App\Http\Controllers;
 
 use App\Http\Support\Clients;
 use App\Http\Support\MonitoringData;
+use App\Support\Audit;
 use App\Support\Auth;
 use App\Support\Db;
 use App\Support\Olt\HuaweiCli;
@@ -14,6 +15,7 @@ use App\Support\Olt\OltInventory;
 use App\Support\Olt\OltManager;
 use App\Support\Olt\OltMapper;
 use App\Support\Olt\OltMonitor;
+use App\Support\Olt\OltPresets;
 use App\Support\Olt\Olts;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -156,6 +158,8 @@ final class OnuController extends Controller
             'filters' => ['q' => $q, 'status' => $status, 'olt' => $oltId, 'board' => $board, 'port' => $port, 'vlan' => $vlan > 0 ? $vlan : 0, 'type' => $type, 'profile' => $profile, 'linked' => $linked],
             'choices' => $choices,
             'waiting' => $waiting,
+            // Restart, turn off and turn on for the ONUs ticked in the list.
+            'canBulk' => Auth::can('nas.manage') && array_filter($olts, OltManager::canQuickChange(...)) !== [],
             'result' => ['rows' => array_map(static fn (array $r) => OltController::onuRow($r) + [
                 'oltId' => (int) $r['olt_id'], 'olt' => (string) $r['olt_name'], 'weak' => (float) $r['rx_warning'], 'veryWeak' => (float) $r['rx_critical'],
             ], $rows), 'total' => $total, 'page' => $page, 'pages' => $pages, 'size' => self::PAGE_SIZE],
@@ -190,7 +194,7 @@ final class OnuController extends Controller
         [$olt, $row] = self::find($id, $onu);
         $clients = Db::select('SELECT c.username,c.first_name,c.last_name,c.company_name,c.address,c.city,c.phone,c.cell_phone FROM customer_onus l JOIN customer_profiles c ON c.id=l.customer_id WHERE l.olt_id=? AND l.sn=? AND l.source<>"none" ORDER BY c.username', [$olt['id'], $row['sn']]);
         return Inertia::render('olts/Onu', [
-            'olt' => ['id' => (int) $olt['id'], 'name' => (string) $olt['name'], 'canRead' => OltManager::canRead($olt), 'canChange' => OltManager::canChange($olt), 'rxWarning' => (float) ($olt['rx_warning'] ?? -27), 'rxCritical' => (float) ($olt['rx_critical'] ?? -30)],
+            'olt' => ['id' => (int) $olt['id'], 'name' => (string) $olt['name'], 'canRead' => OltManager::canRead($olt), 'canChange' => OltManager::canChange($olt), 'canQuick' => OltManager::canQuickChange($olt), 'rxWarning' => (float) ($olt['rx_warning'] ?? -27), 'rxCritical' => (float) ($olt['rx_critical'] ?? -30)],
             'disconnections' => OltMonitor::disconnections((int) $olt['id'], (string) $row['sn']),
             'history' => OltChangelog::forOnu((int) $olt['id'], (string) $row['sn']),
             'addedAt' => OltChangelog::addedAt((int) $olt['id'], (string) $row['sn']),
@@ -202,6 +206,7 @@ final class OnuController extends Controller
                 return $time === false ? null : max(0, time() - $time);
             })(),
             'trafficTables' => OltInventory::saved($olt)['trafficTables'] ?? [],
+            'movePorts' => self::movePorts($olt, $row),
             'ranges' => array_map(static fn (array $r) => $r[2], OltMonitor::RANGES),
             'onu' => OltController::onuRow($row + ['clients' => implode("\n", array_column($clients, 'username'))]),
             'neighbours' => self::neighbours($olt, $row),
@@ -211,6 +216,95 @@ final class OnuController extends Controller
                 'pppoe' => self::radiusLogin((string) $c['username']) !== null,
             ], $clients),
         ]);
+    }
+
+    /**
+     * The OLT's other PON ports, to move this ONU to, with how many ONUs each has.
+     *
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $row
+     * @return list<array{value:string,label:string}>
+     */
+    private static function movePorts(array $olt, array $row): array
+    {
+        $counts = [];
+        foreach (Db::select('SELECT frame,slot,port,COUNT(*) AS n FROM olt_onus WHERE olt_id=? GROUP BY frame,slot,port', [$olt['id']]) as $c) {
+            $counts[$c['frame'] . '/' . $c['slot'] . '/' . $c['port']] = (int) $c['n'];
+        }
+        $max = (int) ($olt['max_onus_per_pon'] ?? Olts::MAX_ONUS);
+        $ports = [];
+        foreach (Db::select('SELECT name FROM olt_ports WHERE olt_id=? AND kind="pon" ORDER BY if_index', [$olt['id']]) as $p) {
+            if (preg_match('~(\d+)\s*/\s*(\d+)\s*/\s*(\d+)~', (string) $p['name'], $m)) {
+                $at = (int) $m[1] . '/' . (int) $m[2] . '/' . (int) $m[3];
+                $n = $counts[$at] ?? 0;
+                if ($at !== $row['frame'] . '/' . $row['slot'] . '/' . $row['port'] && $n < $max) {
+                    $ports[] = ['value' => $at, 'label' => $at . ' (' . $n . ' ONU' . ($n === 1 ? '' : 's') . ')'];
+                }
+            }
+        }
+        return $ports;
+    }
+
+    /** Restart, turn off or turn on the ONUs ticked in the list. One that cannot be changed does not stop the others. */
+    public function bulk(Request $request): RedirectResponse
+    {
+        $action = (string) $request->input('action', '');
+        if (!in_array($action, ['reboot', 'disable', 'enable'], true)) {
+            return $this->fail('Choose what to do with the selected ONUs.');
+        }
+        $ids = array_values(array_unique(array_filter(array_map('intval', (array) $request->input('onus', [])))));
+        if (!$ids) {
+            return $this->fail('Select at least one ONU.');
+        }
+        if (count($ids) > 200) {
+            return $this->fail('Select at most 200 ONUs at a time.');
+        }
+        set_time_limit(900);
+        $rows = Db::select('SELECT * FROM olt_onus WHERE id IN (' . implode(',', array_fill(0, count($ids), '?')) . ') ORDER BY olt_id,frame,slot,port,ont_id', $ids);
+        $olts = [];
+        $done = 0;
+        $errors = [];
+        foreach ($rows as $row) {
+            $olt = $olts[(int) $row['olt_id']] ??= Olts::find((int) $row['olt_id']);
+            try {
+                if ($olt === null) {
+                    throw new RuntimeException('its OLT is gone.');
+                }
+                $action === 'reboot' ? OltManager::reboot($olt, $row) : OltManager::setActive($olt, $row, $action === 'enable');
+                self::staleLive($row);
+                $done++;
+            } catch (RuntimeException $e) {
+                $errors[] = (Olts::onuName((string) $row['description']) ?: (string) $row['sn']) . ': ' . mb_substr($e->getMessage(), 0, 110);
+            }
+        }
+        $failed = count($errors) + count($ids) - count($rows);
+        $verb = ['reboot' => 'restarted', 'disable' => 'turned off', 'enable' => 'turned on'][$action];
+        $message = $done . ' ONU' . ($done === 1 ? '' : 's') . ' ' . $verb . '.' . ($failed ? ' ' . $failed . ' not: ' . (implode(' ', array_slice($errors, 0, 3)) ?: 'no longer in the list.') . (count($errors) > 3 ? ' …' : '') : '');
+        return $done ? back()->with('flash', ['type' => $failed ? 'warning' : 'success', 'message' => $message]) : $this->fail($message);
+    }
+
+    /** Saves what the New ONUs form holds as a preset for this OLT. */
+    public function preset(Request $request, string $id): RedirectResponse
+    {
+        $olt = Olts::find((int) $id);
+        abort_if(!$olt, 404, 'OLT not found.');
+        try {
+            $name = OltPresets::save((int) $olt['id'], (string) $request->input('name', ''), $request->only(OltPresets::FIELDS), (string) (Auth::user()['username'] ?? ''));
+        } catch (RuntimeException $e) {
+            return $this->fail($e->getMessage());
+        }
+        Audit::log('preset_save', 'olt', (string) $olt['id'], null, ['preset' => $name] + $request->only(OltPresets::FIELDS));
+        return back()->with('flash', ['type' => 'success', 'message' => 'Preset "' . $name . '" saved.']);
+    }
+
+    public function presetDelete(string $id, string $preset): RedirectResponse
+    {
+        $olt = Olts::find((int) $id);
+        abort_if(!$olt, 404, 'OLT not found.');
+        $name = OltPresets::delete((int) $olt['id'], (int) $preset);
+        abort_if($name === null, 404, 'Preset not found.');
+        Audit::log('preset_delete', 'olt', (string) $olt['id'], ['preset' => $name]);
+        return back()->with('flash', ['type' => 'success', 'message' => 'Preset "' . $name . '" deleted.']);
     }
 
     /** How long one read of an ONU serves its page, its tabs and a reload: each read is a telnet login on the OLT. */
@@ -256,7 +350,7 @@ final class OnuController extends Controller
      * @param  array<string, mixed>  $row
      * @return array{at:int,data:array<mixed>}
      */
-    private static function liveRead(array $olt, array $row, bool $fresh, int $within = self::LIVE_SECONDS): array
+    public static function liveRead(array $olt, array $row, bool $fresh, int $within = self::LIVE_SECONDS): array
     {
         $cached = $fresh ? null : Cache::get(self::liveKey($row));
         // A read marked old by a change is good only for showing at once (the page opening asks again straight after).
@@ -399,10 +493,10 @@ final class OnuController extends Controller
     public function change(Request $request, string $id, string $onu, string $action): RedirectResponse
     {
         [$olt, $row] = self::find($id, $onu);
-        if (in_array($action, ['delete', 'factory-reset'], true)) {
+        if (in_array($action, ['delete', 'factory-reset', 'move'], true)) {
             Auth::requireCan('danger.delete');
         }
-        set_time_limit(120);
+        set_time_limit($action === 'move' ? 240 : 120);
         $where = Olts::position($row) . ' (' . $row['sn'] . ')';
         try {
             $message = match ($action) {
@@ -436,6 +530,13 @@ final class OnuController extends Controller
                     return OltManager::wanConfig($olt, $row, $request->only(['mode', 'ip_index', 'vlan', 'priority', 'wan_profile', 'route_profile', 'route_lan', 'pppoe_user', 'pppoe_password', 'ip', 'mask', 'gateway', 'dns1', 'dns2']), $login);
                 })(),
                 'bridge' => OltManager::bridge($olt, $row, (int) $request->input('vlan', 0)),
+                'move' => (static function () use ($olt, $row, $request) {
+                    if (!preg_match('~^(\d{1,2})/(\d{1,2})/(\d{1,3})$~D', (string) $request->input('port', ''), $m)) {
+                        throw new RuntimeException('Choose the PON port to move the ONU to.');
+                    }
+                    $moved = OltManager::move($olt, $row, (int) $m[1], (int) $m[2], (int) $m[3]);
+                    return 'ONU ' . $row['sn'] . ' is now ' . Olts::position($moved) . ', with the same settings. It comes online there within a minute of its fibre being connected.';
+                })(),
                 'add-speed' => (static function () use ($olt, $request) {
                     $table = OltManager::addSpeed($olt, (int) $request->input('mbps', 0));
                     return 'The OLT now has ' . (int) $request->input('mbps', 0) . 'M as traffic table ' . $table['id'] . '. Choose it under Configure.';
@@ -454,7 +555,8 @@ final class OnuController extends Controller
         if ($action === 'add-speed') {
             Cache::forget(self::choicesKey($olt));
         }
-        return $action === 'delete' ? $this->ok('/olts/' . (int) $olt['id'], $message) : back()->with('flash', ['type' => 'success', 'message' => $message]);
+        // Removed from a client's page: back to that client, not to the OLT's list.
+        return $action === 'delete' && !$request->boolean('stay') ? $this->ok('/olts/' . (int) $olt['id'], $message) : back()->with('flash', ['type' => 'success', 'message' => $message]);
     }
 
     /** The page that lists ONUs plugged in but not yet added. Opening it asks the OLT. */
@@ -474,6 +576,7 @@ final class OnuController extends Controller
         $client = $username === '' ? null : Db::row('SELECT username,first_name,last_name,company_name FROM customer_profiles WHERE username=?', [$username]);
         return Inertia::render('olts/Provision', [
             'olt' => ['id' => (int) $olt['id'], 'name' => (string) $olt['name'], 'canChange' => OltManager::canChange($olt)],
+            'presets' => OltPresets::all((int) $olt['id']),
             'options' => $options,
             'error' => $error,
             'client' => $client ? ['username' => (string) $client['username'], 'description' => HuaweiCli::description((trim($client['first_name'] . ' ' . $client['last_name']) ?: (string) $client['company_name']) . ' ' . $client['username'])] : null,
@@ -500,6 +603,9 @@ final class OnuController extends Controller
             return $this->fail($e->getMessage());
         }
         $message = 'ONU ' . $onu['sn'] . ' was added as ' . Olts::position($onu) . '.';
+        if (($olt['min_rx_authorize'] ?? null) !== null) {
+            $message .= $onu['signal'] === null ? ' Its signal could not be checked: it did not come online in time.' : sprintf(' It receives %.1f dBm.', $onu['signal']);
+        }
         if ($client) {
             try {
                 OltMapper::linkBySerial((int) $client['id'], (string) $client['username'], (string) $onu['sn'], (string) (Auth::user()['username'] ?? ''));

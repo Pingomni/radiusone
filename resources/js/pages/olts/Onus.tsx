@@ -1,9 +1,10 @@
 import { Link, router } from '@inertiajs/react';
 import { useState } from 'react';
+import { useConfirm } from '@/components/confirm';
 import Icon from '@/components/Icon';
 import { onuName, OnuStatus, SignalReading, type OnuRow } from '@/components/olt';
 import { DataTable, Pagination } from '@/components/table';
-import { State, Time } from '@/components/ui';
+import { ListMenu, State, Time } from '@/components/ui';
 import AppLayout from '@/layouts/AppLayout';
 import type { Paginated } from '@/lib/types';
 
@@ -21,8 +22,19 @@ const VIEWS: [status: string, label: string, key: keyof Counts][] = [
 const clean = (f: Filters) => Object.fromEntries(Object.entries(f).filter(([, v]) => v !== '' && v !== 0)) as Record<string, string | number>;
 
 /** Every ONU on every OLT: find one without first choosing its OLT. */
-export default function Onus({ olts, counts, filters, choices, waiting, result }: { olts: { id: number; name: string }[]; counts: Counts; filters: Filters; choices: Choices; waiting: Waiting[]; result: Paginated<Row> }) {
+const BULK: Record<string, [label: string, title: string, message: string]> = {
+    reboot: ['Restart', 'Restart the selected ONUs?', 'Each one loses its connection for a minute or two.'],
+    disable: ['Turn off', 'Turn the selected ONUs off?', 'They stay offline until turned on again. Their settings stay on the OLT.'],
+    enable: ['Turn on', 'Turn the selected ONUs on?', 'They come online within a minute.'],
+};
+
+export default function Onus({ olts, counts, filters, choices, waiting, canBulk, result }: { olts: { id: number; name: string }[]; counts: Counts; filters: Filters; choices: Choices; waiting: Waiting[]; canBulk: boolean; result: Paginated<Row> }) {
     const [q, setQ] = useState(filters.q);
+    const ask = useConfirm();
+    const [selected, setSelected] = useState<number[]>([]);
+    const [action, setAction] = useState('');
+    const allOnPage = result.rows.length > 0 && result.rows.every((r) => selected.includes(r.id));
+    const bulk = canBulk && filters.status !== 'waiting';
     const go = (next: Filters) => router.get('/onus', clean(next), { preserveState: true, preserveScroll: true });
     const several = olts.length > 1;
     const filtered = !!(filters.olt || filters.board || filters.port || filters.vlan || filters.type || filters.profile || filters.linked || filters.q);
@@ -60,6 +72,30 @@ export default function Onus({ olts, counts, filters, choices, waiting, result }
                     {pick('ONU type', filters.type, choices.types.map((t) => [t, t]), (v) => set({ type: v }))}
                     {pick('Profile', filters.profile, choices.profiles.map((t) => [t, t]), (v) => set({ profile: v }))}
                     {pick('Client', filters.linked, [['yes', 'Linked'], ['no', 'Not linked']], (v) => set({ linked: v }))}
+                    {bulk && (
+                        <ListMenu summary={selected.length > 0 ? <span role="status">{selected.length} selected</span> : 'Bulk actions'} className="list-menu list-bulk-menu">
+                            <div className="list-menu-options">
+                                <form
+                                    className="bulk-actions"
+                                    onSubmit={async (event) => {
+                                        event.preventDefault();
+                                        const [, title, message] = BULK[action];
+                                        const ok = await ask({ title, message: `${selected.length} ${selected.length === 1 ? 'ONU' : 'ONUs'}. ${message}`, confirmLabel: BULK[action][0], typeToConfirm: action === 'enable' || selected.length < 5 ? undefined : String(selected.length) });
+                                        if (ok) router.post('/onus/bulk', { action, onus: selected }, { preserveScroll: true, onSuccess: () => setSelected([]) });
+                                    }}
+                                >
+                                    <label>
+                                        <span>Action</span>
+                                        <select name="action" required value={action} onChange={(e) => setAction(e.target.value)}>
+                                            <option value="">Choose</option>
+                                            {Object.entries(BULK).map(([value, [label]]) => <option key={value} value={value}>{label}</option>)}
+                                        </select>
+                                    </label>
+                                    <button className="primary" disabled={!selected.length || !action}>Apply</button>
+                                </form>
+                            </div>
+                        </ListMenu>
+                    )}
                 </div>
                 {filters.status === 'waiting' ? (
                     <DataTable
@@ -82,7 +118,12 @@ export default function Onus({ olts, counts, filters, choices, waiting, result }
                             serverPaginated
                             emptyText={counts.total ? 'No ONU matches.' : 'No ONUs read yet.'}
                             columns={[
-                                { header: 'ONU', className: 'wrap', cell: (o) => <Link className="olt-onu-cell" href={`/olts/${o.oltId}/onus/${o.id}`}><strong>{onuName(o.description).name || o.sn}</strong>{onuName(o.description).note && <small>{onuName(o.description).note}</small>}<small className="mono">{o.sn}</small></Link> },
+                                ...(bulk ? [{
+                                    header: <input type="checkbox" aria-label="Select all ONUs on this page" checked={allOnPage} onChange={(e) => setSelected(e.target.checked ? result.rows.map((r) => r.id) : [])} />,
+                                    noExport: true,
+                                    cell: (o: Row) => <input type="checkbox" aria-label={`Select ${o.sn}`} checked={selected.includes(o.id)} onChange={(e) => setSelected(e.target.checked ? [...selected, o.id] : selected.filter((id) => id !== o.id))} />,
+                                }] : []),
+                                { header: 'ONU', className: 'wrap', cell: (o: Row) => <Link className="olt-onu-cell" href={`/olts/${o.oltId}/onus/${o.id}`}><strong>{onuName(o.description).name || o.sn}</strong>{onuName(o.description).note && <small>{onuName(o.description).note}</small>}<small className="mono">{o.sn}</small></Link> },
                                 { header: 'Status', cell: (o) => (o.active === false ? <State tone="warning">Turned off</State> : <OnuStatus status={o.status} />) },
                                 { header: 'OLT and port', cell: (o) => <span className="list-cell-stack"><Link href={`/olts/${o.oltId}`}>{o.olt}</Link><span className="list-subline mono">{o.position}</span></span> },
                                 { header: 'Client', cell: (o) => (o.clients.length ? o.clients.map((u) => <div key={u}><Link href={`/clients/${encodeURIComponent(u)}/edit?tab=onu`}>{u}</Link></div>) : <span className="onu-pending">Not linked</span>) },

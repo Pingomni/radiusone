@@ -17,6 +17,9 @@ use Throwable;
  */
 final class OltManager
 {
+    /** How long a new ONU is given to come online so its signal can be checked, in seconds. */
+    public static int $signalWait = 60;
+
     /** @param  array<string, mixed>  $olt */
     public static function canRead(array $olt): bool
     {
@@ -29,11 +32,61 @@ final class OltManager
         return self::canRead($olt) && !empty($olt['manage_enabled']);
     }
 
+    /**
+     * This OLT is changed over SNMP: it has been saved with a read-write community (every OLT saved since 3.4).
+     *
+     * @param  array<string, mixed>  $olt
+     */
+    public static function snmpWrite(array $olt): bool
+    {
+        return (bool) $olt['enabled'] && !empty($olt['snmp_write_enabled']);
+    }
+
+    /**
+     * The quick changes may be made: restart, turn off or rename an ONU, one of its LAN ports, autofind, and a PON
+     * port off or on. They go over SNMP when that is on and over telnet otherwise; everything else needs telnet
+     * (canChange).
+     *
+     * @param  array<string, mixed>  $olt
+     */
+    public static function canQuickChange(array $olt): bool
+    {
+        return !empty($olt['manage_enabled']) && (self::canRead($olt) || self::snmpWrite($olt));
+    }
+
+    /**
+     * A quick change: over SNMP when that is on for the OLT; over telnet when it is not, or when the OLT did not
+     * answer over SNMP. An OLT that answered "no" over SNMP is believed.
+     *
+     * @param  array<string, mixed>  $olt
+     * @param  callable(HuaweiSnmpWrite): list<string>  $snmp
+     * @param  callable(): array<int, string>  $telnet
+     * @return array<int, string> what was sent
+     */
+    private static function quick(array $olt, callable $snmp, callable $telnet): array
+    {
+        if (!self::canQuickChange($olt)) {
+            throw new RuntimeException('Changes are turned off for this OLT. Turn on "Allow changes from the portal" under Edit first.');
+        }
+        if (self::snmpWrite($olt)) {
+            try {
+                return self::locked($olt, static fn (): array => $snmp(HuaweiSnmpWrite::for($olt)));
+            } catch (OltUnreachable $e) {
+                if (!self::canChange($olt)) {
+                    throw new RuntimeException('The OLT did not answer over SNMP. ' . $e->getMessage());
+                }
+            }
+        }
+        return $telnet();
+    }
+
     /** @param  array<string, mixed>  $olt */
     private static function requireChange(array $olt): void
     {
         if (!self::canChange($olt)) {
-            throw new RuntimeException('Changes are turned off for this OLT. Turn on "Allow changes from the portal" under Edit first.');
+            throw new RuntimeException(self::canQuickChange($olt)
+                ? 'This change goes over telnet, which is off for this OLT. Turn telnet on under Edit first.'
+                : 'Changes are turned off for this OLT. Turn on "Allow changes from the portal" under Edit first.');
         }
     }
 
@@ -72,19 +125,38 @@ final class OltManager
      */
     private static function session(array $olt, callable $work, float $budget = 90.0): mixed
     {
+        return self::locked($olt, static function () use ($olt, $work, $budget): mixed {
+            $t = self::telnet($olt, $budget);
+            try {
+                $t->open();
+                $t->command('scroll');
+                // For this login only: the OLT stops asking "press Enter for more options" after every command.
+                $t->command('undo smart');
+                return $work($t);
+            } finally {
+                $t->close();
+            }
+        });
+    }
+
+    /**
+     * One change at a time per OLT, whichever way it travels.
+     *
+     * @template T
+     *
+     * @param  array<string, mixed>  $olt
+     * @param  callable(): T  $work
+     * @return T
+     */
+    private static function locked(array $olt, callable $work): mixed
+    {
         $lock = 'radiusone:olt-change:' . (int) $olt['id'] . ':' . substr(hash('sha256', (string) Db::value('SELECT DATABASE()')), 0, 20);
         if ((int) Db::value('SELECT GET_LOCK(?,15)', [$lock]) !== 1) {
             throw new RuntimeException('Someone else is changing this OLT right now. Try again in a moment.');
         }
-        $t = self::telnet($olt, $budget);
         try {
-            $t->open();
-            $t->command('scroll');
-            // For this login only: the OLT stops asking "press Enter for more options" after every command.
-            $t->command('undo smart');
-            return $work($t);
+            return $work();
         } finally {
-            $t->close();
             Db::value('SELECT RELEASE_LOCK(?)', [$lock]);
         }
     }
@@ -128,6 +200,17 @@ final class OltManager
      */
     public static function reboot(array $olt, array $onu): void
     {
+        $sent = self::quick($olt, static fn (HuaweiSnmpWrite $w): array => $w->reboot($onu), static fn (): array => self::rebootByTelnet($olt, $onu));
+        self::done($olt, $onu, 'onu_reboot', $sent);
+    }
+
+    /**
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $onu
+     * @return array<int, string>
+     */
+    private static function rebootByTelnet(array $olt, array $onu): array
+    {
         self::requireChange($olt);
         $sent = [];
         self::session($olt, static function (OltTelnet $t) use ($onu, &$sent): void {
@@ -139,7 +222,7 @@ final class OltManager
             $t->command(sprintf('interface gpon %d/%d', $onu['frame'], $onu['slot']));
             self::send($t, sprintf('ont reset %d %d', $onu['port'], $onu['ont_id']), $sent, true);
         });
-        self::done($olt, $onu, 'onu_reboot', $sent);
+        return $sent;
     }
 
     /**
@@ -147,8 +230,21 @@ final class OltManager
      *
      * @param  array<string, mixed>  $olt
      * @param  array<string, mixed>  $onu
+     * @param  array<string, mixed>  $more  kept with the change, for example why the portal did it by itself
      */
-    public static function setActive(array $olt, array $onu, bool $active): void
+    public static function setActive(array $olt, array $onu, bool $active, array $more = []): void
+    {
+        $sent = self::quick($olt, static fn (HuaweiSnmpWrite $w): array => $w->setActive($onu, $active), static fn (): array => self::setActiveByTelnet($olt, $onu, $active));
+        Db::exec('UPDATE olt_onus SET active=?' . ($active ? '' : ',status="offline"') . ' WHERE id=?', [$active ? 1 : 0, $onu['id']]);
+        self::done($olt, $onu, $active ? 'onu_enable' : 'onu_disable', $sent, $more);
+    }
+
+    /**
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $onu
+     * @return array<int, string>
+     */
+    private static function setActiveByTelnet(array $olt, array $onu, bool $active): array
     {
         self::requireChange($olt);
         $sent = [];
@@ -163,31 +259,34 @@ final class OltManager
                 throw new RuntimeException('The OLT accepted the command, but still shows this ONU as ' . $flag . '.');
             }
         });
-        Db::exec('UPDATE olt_onus SET active=?' . ($active ? '' : ',status="offline"') . ' WHERE id=?', [$active ? 1 : 0, $onu['id']]);
-        self::done($olt, $onu, $active ? 'onu_enable' : 'onu_disable', $sent);
+        return $sent;
     }
 
     /**
      * @param  array<string, mixed>  $olt
      * @param  array<string, mixed>  $onu
+     * @param  array<string, mixed>  $more  kept with the change
      * @return string the description as saved on the OLT
      */
-    public static function describe(array $olt, array $onu, string $typed): string
+    public static function describe(array $olt, array $onu, string $typed, array $more = []): string
     {
-        self::requireChange($olt);
         $description = HuaweiCli::description($typed);
         if ($description === '') {
             throw new RuntimeException('Enter a description of letters and digits (up to 64 characters).');
         }
-        $sent = [];
-        self::session($olt, static function (OltTelnet $t) use ($onu, $description, &$sent): void {
-            self::verify($t, $onu);
-            $t->command('config');
-            $t->command(sprintf('interface gpon %d/%d', $onu['frame'], $onu['slot']));
-            self::send($t, sprintf('ont modify %d %d desc "%s"', $onu['port'], $onu['ont_id'], $description), $sent);
+        $sent = self::quick($olt, static fn (HuaweiSnmpWrite $w): array => $w->describe($onu, $description), static function () use ($olt, $onu, $description): array {
+            self::requireChange($olt);
+            $sent = [];
+            self::session($olt, static function (OltTelnet $t) use ($onu, $description, &$sent): void {
+                self::verify($t, $onu);
+                $t->command('config');
+                $t->command(sprintf('interface gpon %d/%d', $onu['frame'], $onu['slot']));
+                self::send($t, sprintf('ont modify %d %d desc "%s"', $onu['port'], $onu['ont_id'], $description), $sent);
+            });
+            return $sent;
         });
         Db::exec('UPDATE olt_onus SET description=? WHERE id=?', [$description, $onu['id']]);
-        self::done($olt, $onu, 'onu_describe', $sent, ['before' => (string) $onu['description'], 'after' => $description]);
+        self::done($olt, $onu, 'onu_describe', $sent, ['before' => (string) $onu['description'], 'after' => $description] + $more);
         return $description;
     }
 
@@ -239,7 +338,6 @@ final class OltManager
      */
     public static function port(array $olt, int $frame, int $slot, int $port, string $action): string
     {
-        self::requireChange($olt);
         $where = "$frame/$slot/$port";
         [$command, $confirm, $message] = match ($action) {
             'autofind-on' => ["port $port ont-auto-find enable", false, "Autofind is on for $where: new ONUs plugged in there show under New ONUs."],
@@ -249,22 +347,33 @@ final class OltManager
             'on' => ["undo shutdown $port", false, "PON port $where is turned on. Its ONUs come back within a few minutes."],
             default => throw new RuntimeException('Unknown action.'),
         };
-        $sent = [];
-        $now = self::session($olt, static function (OltTelnet $t) use ($frame, $slot, $port, $command, $confirm, $where, &$sent): array {
-            $t->command('config');
-            $t->command("interface gpon $frame/$slot");
-            // The port must be one the OLT itself lists on that card.
-            $before = HuaweiCli::portBlocks($t->command("display port info $port"))[$where] ?? null;
-            if ($before === null) {
-                throw new RuntimeException("The OLT has no PON port $where.");
-            }
-            self::send($t, $command, $sent, $confirm);
-            $after = HuaweiCli::portBlocks($t->command("display port info $port"));
-            return array_key_exists($where, $after) ? $after[$where] : [];
-        });
+        $autofind = $admin = null;
+        $byTelnet = static function () use ($olt, $frame, $slot, $port, $command, $confirm, $where, &$autofind, &$admin): array {
+            self::requireChange($olt);
+            $sent = [];
+            $now = self::session($olt, static function (OltTelnet $t) use ($frame, $slot, $port, $command, $confirm, $where, &$sent): array {
+                $t->command('config');
+                $t->command("interface gpon $frame/$slot");
+                // The port must be one the OLT itself lists on that card.
+                $before = HuaweiCli::portBlocks($t->command("display port info $port"))[$where] ?? null;
+                if ($before === null) {
+                    throw new RuntimeException("The OLT has no PON port $where.");
+                }
+                self::send($t, $command, $sent, $confirm);
+                $after = HuaweiCli::portBlocks($t->command("display port info $port"));
+                return array_key_exists($where, $after) ? $after[$where] : [];
+            });
+            $autofind = isset($now['Autofind']) ? strtolower($now['Autofind']) === 'enable' : null;
+            $admin = isset($now['Admin State']) ? strtolower($now['Admin State']) === 'on' : null;
+            return $sent;
+        };
+        // Restarting every ONU of a port is one command on the command line only.
+        $sent = $action === 'restart-onus' ? $byTelnet() : self::quick($olt, static function (HuaweiSnmpWrite $w) use ($frame, $slot, $port, $action, &$autofind, &$admin): array {
+            $done = $w->port($frame, $slot, $port, str_starts_with($action, 'autofind') ? 'autofind' : 'admin', in_array($action, ['autofind-on', 'on'], true));
+            [$autofind, $admin] = [$done['autofind'], $done['admin']];
+            return $done['sent'];
+        }, $byTelnet);
         // Believe the OLT, not the absence of an error.
-        $autofind = isset($now['Autofind']) ? strtolower($now['Autofind']) === 'enable' : null;
-        $admin = isset($now['Admin State']) ? strtolower($now['Admin State']) === 'on' : null;
         $wrong = match ($action) {
             'autofind-on' => $autofind === false, 'autofind-off' => $autofind === true, 'off' => $admin === true, 'on' => $admin === false, default => false,
         };
@@ -272,8 +381,9 @@ final class OltManager
             throw new RuntimeException("The OLT accepted the command, but port $where still shows the old setting.");
         }
         $inventory = OltInventory::saved($olt);
-        if (isset($inventory['pon'][$where])) {
-            $saved = (array) $inventory['pon'][$where];
+        // Without telnet there is no inventory read: what the OLT just showed is kept for the port list.
+        if (isset($inventory['pon'][$where]) || !self::canRead($olt)) {
+            $saved = (array) ($inventory['pon'][$where] ?? []);
             $inventory['pon'][$where] = ['autofind' => $autofind ?? ($saved['autofind'] ?? null), 'admin' => $admin ?? ($saved['admin'] ?? null)] + $saved;
             Db::exec('UPDATE olts SET inventory=? WHERE id=?', [json_encode($inventory, JSON_INVALID_UTF8_SUBSTITUTE), $olt['id']]);
         }
@@ -830,6 +940,17 @@ final class OltManager
      */
     public static function lanPort(array $olt, array $onu, int $eth, bool $on): void
     {
+        $sent = self::quick($olt, static fn (HuaweiSnmpWrite $w): array => $w->lanPort($onu, $eth, $on), static fn (): array => self::lanPortByTelnet($olt, $onu, $eth, $on));
+        self::done($olt, $onu, $on ? 'onu_lan_on' : 'onu_lan_off', $sent, ['lan_port' => $eth]);
+    }
+
+    /**
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $onu
+     * @return array<int, string>
+     */
+    private static function lanPortByTelnet(array $olt, array $onu, int $eth, bool $on): array
+    {
         self::requireChange($olt);
         $sent = [];
         self::session($olt, static function (OltTelnet $t) use ($onu, $eth, $on, &$sent): void {
@@ -846,7 +967,7 @@ final class OltManager
                 throw new RuntimeException('The OLT accepted the command, but LAN port ' . $eth . ' still shows as ' . ($on ? 'off' : 'on') . '.');
             }
         });
-        self::done($olt, $onu, $on ? 'onu_lan_on' : 'onu_lan_off', $sent, ['lan_port' => $eth]);
+        return $sent;
     }
 
     /** Commands that save, restart, remove or cut off: the terminal sends them only once the operator said yes to them. */
@@ -1410,9 +1531,10 @@ final class OltManager
      *
      * @param  array<string, mixed>  $olt
      * @param  array<string, mixed>  $input
+     * @param  array<string, mixed>  $more  kept with the change (the preset an ONU was added with by itself)
      * @return array<string, mixed> the new ONU, as a row of olt_onus
      */
-    public static function authorize(array $olt, array $input): array
+    public static function authorize(array $olt, array $input, array $more = []): array
     {
         self::requireChange($olt);
         $int = static function (string $key, string $label, int $min, int $max, bool $optional = false) use ($input): ?int {
@@ -1488,6 +1610,7 @@ final class OltManager
                 }
                 $t->command('quit');
                 self::send($t, sprintf('service-port vlan %d gpon %d/%d/%d ont %d gemport %d multi-service user-vlan %d tag-transform translate inbound traffic-table index %d outbound traffic-table index %d', $vlan, $at['frame'], $at['slot'], $p, $n, $gem, $vlan, $up, $down), $sent);
+                $onu['signal'] = self::acceptSignal($olt, $onu);
             } catch (Throwable $e) {
                 $why = $e instanceof RuntimeException ? $e->getMessage() : 'an internal error';
                 try {
@@ -1509,7 +1632,145 @@ final class OltManager
         Db::exec('INSERT INTO olt_onus (olt_id,frame,slot,port,ont_id,sn,description,onu_model,status,active,seen_at) VALUES (?,?,?,?,?,?,?,?,"unknown",1,NOW())
             ON DUPLICATE KEY UPDATE sn=VALUES(sn),description=VALUES(description),onu_model=VALUES(onu_model),status="unknown",active=1,seen_at=NOW()', [$olt['id'], $onu['frame'], $onu['slot'], $onu['port'], $onu['ont_id'], $sn, $description, $onu['onu_model']]);
         $row = Db::row('SELECT * FROM olt_onus WHERE olt_id=? AND frame=? AND slot=? AND port=? AND ont_id=?', [$olt['id'], $onu['frame'], $onu['slot'], $onu['port'], $onu['ont_id']]);
-        self::done($olt, $row, 'onu_add', $sent, ['mode' => $mode, 'vlan' => $vlan]);
+        self::done($olt, $row, 'onu_add', $sent, ['mode' => $mode, 'vlan' => $vlan] + $more);
+        return $row + ['signal' => $onu['signal'] ?? null];
+    }
+
+    /**
+     * Has the OLT write its running configuration to its own storage, so what was changed survives a restart of the
+     * OLT. The OLT answers at once and writes in the background, for a minute or two.
+     *
+     * @param  array<string, mixed>  $olt
+     */
+    public static function saveConfig(array $olt): void
+    {
+        self::requireChange($olt);
+        $sent = [];
+        self::session($olt, static function (OltTelnet $t) use (&$sent): void {
+            self::send($t, 'save', $sent);
+        }, 120.0);
+        Audit::log('olt_save', 'olt', (string) $olt['id'], null, ['olt' => (string) $olt['name'], 'commands' => $sent]);
+        OltChangelog::add((int) $olt['id'], 'olt_save', null, null, ['commands' => $sent]);
+    }
+
+    /**
+     * With a lowest signal set for the OLT (Edit): waits for the new ONU to come online and refuses it when it receives
+     * less. An ONU that does not come online in time, or an OLT that does not answer, is no reason to take it off.
+     *
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $onu
+     * @return ?float what the ONU receives, in dBm; null with no limit set or no reading in time
+     */
+    private static function acceptSignal(array $olt, array $onu): ?float
+    {
+        $limit = $olt['min_rx_authorize'] ?? null;
+        if ($limit === null || $limit === '') {
+            return null;
+        }
+        $until = microtime(true) + self::$signalWait;
+        $rx = null;
+        while (true) {
+            try {
+                $rx = HuaweiMa5800::onuRx(Olts::snmp($olt, 15.0, 3.0, 1), (int) $onu['frame'], (int) $onu['slot'], (int) $onu['port'], (int) $onu['ont_id']);
+            } catch (RuntimeException) {
+                $rx = null;
+            }
+            if ($rx !== null || microtime(true) >= $until) {
+                break;
+            }
+            usleep(3000000);
+        }
+        if ($rx !== null && $rx < (float) $limit) {
+            throw new RuntimeException(sprintf('The ONU receives %.1f dBm, weaker than the %.1f dBm this OLT accepts for a new ONU. Check the fibre and its connectors.', $rx, (float) $limit));
+        }
+        return $rx;
+    }
+
+    /**
+     * Moves an ONU to another PON port of the same OLT with everything it has set. The OLT has no command for it, so the
+     * ONU is removed and added again from its own part of the running configuration, which is first kept in the audit
+     * log. If the new port refuses it, it is put back where it was.
+     *
+     * @param  array<string, mixed>  $olt
+     * @param  array<string, mixed>  $onu
+     * @return array<string, mixed> the ONU's row at its new position
+     */
+    public static function move(array $olt, array $onu, int $frame, int $slot, int $port): array
+    {
+        self::requireChange($olt);
+        $to = "$frame/$slot/$port";
+        if ([$frame, $slot, $port] === [(int) $onu['frame'], (int) $onu['slot'], (int) $onu['port']]) {
+            throw new RuntimeException('This ONU is already on port ' . $to . '.');
+        }
+        $max = (int) ($olt['max_onus_per_pon'] ?? Olts::MAX_ONUS);
+        $onPort = (int) Db::value('SELECT COUNT(*) FROM olt_onus WHERE olt_id=? AND frame=? AND slot=? AND port=?', [$olt['id'], $frame, $slot, $port]);
+        if ($onPort >= $max) {
+            throw new RuntimeException(sprintf('Port %s already has %d ONUs, the most this OLT allows per PON port (%d).', $to, $onPort, $max));
+        }
+        $hex = HuaweiCli::serialForCli((string) $onu['sn']);
+        $sent = [];
+        $moved = self::session($olt, static function (OltTelnet $t) use ($olt, $onu, $frame, $slot, $port, $to, $hex, &$sent): array {
+            self::verify($t, $onu);
+            [$p, $n] = [(int) $onu['port'], (int) $onu['ont_id']];
+            $script = HuaweiCli::onuScript(HuaweiCli::configText($t->command(sprintf('display current-configuration ont %d/%d/%d %d', $onu['frame'], $onu['slot'], $p, $n))), $p, $n);
+            if ($hex === null || !str_contains($script['add'], '"' . $hex . '"')) {
+                throw new RuntimeException('The OLT gave the settings of another ONU. Nothing was changed. Use Read now, then try again.');
+            }
+            $t->command('config');
+            $t->command("interface gpon $frame/$slot");
+            if (!array_key_exists($to, HuaweiCli::portBlocks($t->command("display port info $port")))) {
+                throw new RuntimeException("The OLT has no PON port $to.");
+            }
+            $t->command('quit');
+            // Kept before anything is removed, so the ONU can always be added again by hand.
+            Audit::log('onu_move_settings', 'onu', (string) $onu['sn'], null, ['olt' => (string) $olt['name'], 'position' => Olts::position($onu), 'commands' => [$script['add'], ...$script['ont'], ...$script['servicePorts']]]);
+            self::remove($t, $onu, $sent);
+            $new = null;
+            try {
+                $t->command("interface gpon $frame/$slot");
+                $added = self::send($t, (string) preg_replace('/^ont add \d+ \d+ /', "ont add $port ", $script['add']), $sent);
+                if (!preg_match_all('/PortID\s*:\s*\d+\s*,\s*ONTID\s*:\s*(\d+)/i', $added, $match)) {
+                    throw new RuntimeException('The OLT did not say which number it gave the ONU on ' . $to . '.');
+                }
+                $new = ['frame' => $frame, 'slot' => $slot, 'port' => $port, 'ont_id' => (int) end($match[1]), 'sn' => (string) $onu['sn']];
+                foreach ($script['ont'] as $line) {
+                    self::send($t, HuaweiCli::onuLineAt($line, $p, $n, $port, $new['ont_id']), $sent);
+                }
+                $t->command('quit');
+                foreach ($script['servicePorts'] as $line) {
+                    self::send($t, HuaweiCli::servicePortAt($line, $to, $new['ont_id']), $sent);
+                }
+                return $new;
+            } catch (Throwable $e) {
+                $why = $e instanceof RuntimeException ? $e->getMessage() : 'an internal error';
+                try {
+                    // From wherever the failure left the command line.
+                    $t->command('quit');
+                    $t->command('config');
+                    if ($new !== null) {
+                        self::remove($t, $new, $sent);
+                    }
+                    $t->command(sprintf('interface gpon %d/%d', $onu['frame'], $onu['slot']));
+                    self::send($t, $script['add'], $sent);
+                    foreach ($script['ont'] as $line) {
+                        self::send($t, $line, $sent);
+                    }
+                    $t->command('quit');
+                    foreach ($script['servicePorts'] as $line) {
+                        self::send($t, $line, $sent);
+                    }
+                } catch (Throwable) {
+                    throw new RuntimeException($why . ' The ONU could NOT be put back at ' . Olts::position($onu) . ': add it again on the OLT by hand. Its settings are in the audit log, under "onu_move_settings".');
+                }
+                throw new RuntimeException($why . ' The ONU was put back at ' . Olts::position($onu) . ' as it was.');
+            }
+        }, 150.0);
+
+        // The same row, so the ONU keeps its page, its history and its client; a stale row at the new position goes.
+        Db::exec('DELETE FROM olt_onus WHERE olt_id=? AND frame=? AND slot=? AND port=? AND ont_id=? AND id<>?', [$olt['id'], $moved['frame'], $moved['slot'], $moved['port'], $moved['ont_id'], $onu['id']]);
+        Db::exec('UPDATE olt_onus SET frame=?,slot=?,port=?,ont_id=?,status="unknown" WHERE id=?', [$moved['frame'], $moved['slot'], $moved['port'], $moved['ont_id'], $onu['id']]);
+        $row = (array) Db::row('SELECT * FROM olt_onus WHERE id=?', [$onu['id']]);
+        self::done($olt, $row, 'onu_move', $sent, ['from' => Olts::position($onu), 'to' => Olts::position($row)]);
         return $row;
     }
 }

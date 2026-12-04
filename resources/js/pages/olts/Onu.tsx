@@ -28,7 +28,7 @@ type Live = {
 };
 type Answer = { ok: true; data: Live; age?: number; failed?: string } | { ok: false; error: string };
 type TrafficTable = { id: number; cir: string; pir: string };
-type OltInfo = { id: number; name: string; canRead: boolean; canChange: boolean; rxWarning: number; rxCritical: number };
+type OltInfo = { id: number; name: string; canRead: boolean; canChange: boolean; canQuick: boolean; rxWarning: number; rxCritical: number };
 type Client = { username: string; name: string; address: string; phone: string; pppoe: boolean };
 type Profile = { id: number; name: string; bound: number };
 type OmciWan = { mode: 'dhcp' | 'pppoe' | 'static'; vlan: number; priority: number; user: string; internet: boolean; profile: number | null };
@@ -755,12 +755,37 @@ function Waiting({ live }: { live: LiveState }) {
 
 type Neighbour = { href: string; name: string; position: string };
 
-export default function OnuPage({ olt, onu, neighbours, clients, disconnections, timeline, since, trafficTables, ranges, history, addedAt }: {
-    olt: OltInfo; onu: OnuRow; neighbours: { previous: Neighbour | null; next: Neighbour | null }; clients: Client[]; disconnections: { day: number; week: number }; timeline: Timeline; since: number | null; trafficTables: TrafficTable[]; ranges: Record<string, string>; history: Change[]; addedAt: string | null;
+/** Move the ONU, with its settings, to another PON port of the same OLT. */
+function MoveOnu({ base, sn, ports }: { base: string; sn: string; ports: { value: string; label: string }[] }) {
+    const [port, setPort] = useState('');
+    return (
+        <Panel title="Move to another port">
+            <div className="toolbar onu-move">
+                <select aria-label="PON port" value={port} onChange={(e) => setPort(e.target.value)}>
+                    <option value="">Choose a port</option>
+                    {ports.map((p) => <option key={p.value} value={p.value}>{p.label}</option>)}
+                </select>
+                <PostButton
+                    action={`${base}/move`}
+                    data={{ port }}
+                    label="Move ONU"
+                    className="button"
+                    disabled={port === ''}
+                    confirm={{ title: `Move ${sn} to port ${port}?`, message: 'The ONU is removed from its port and added on the new one with the same settings. It is offline until its fibre is on the new port.', confirmLabel: 'Move', typeToConfirm: sn }}
+                />
+            </div>
+        </Panel>
+    );
+}
+
+export default function OnuPage({ olt, onu, neighbours, clients, disconnections, timeline, since, trafficTables, movePorts, ranges, history, addedAt }: {
+    olt: OltInfo; onu: OnuRow; neighbours: { previous: Neighbour | null; next: Neighbour | null }; clients: Client[]; disconnections: { day: number; week: number }; timeline: Timeline; since: number | null; trafficTables: TrafficTable[]; movePorts: { value: string; label: string }[]; ranges: Record<string, string>; history: Change[]; addedAt: string | null;
 }) {
     const can = useCan();
     const base = `/olts/${olt.id}/onus/${onu.id}`;
     const mayChange = can('nas.manage') && olt.canChange;
+    // Restart, turn off and rename also go over SNMP; the rest needs telnet.
+    const mayQuick = can('nas.manage') && olt.canQuick;
     const off = onu.active === false;
     const sections = useRef<HTMLDivElement>(null);
     const live = useLive(base, olt.canRead);
@@ -788,7 +813,7 @@ export default function OnuPage({ olt, onu, neighbours, clients, disconnections,
         ...(olt.canRead ? [{ key: 'status', title: 'Status', icon: 'logs', content: <FullStatus base={base} /> }] : []),
         ...(olt.canRead ? [{ key: 'config', title: 'Running config', icon: 'logs', content: <RunningConfig live={live} /> }] : []),
         { key: 'history', title: 'History', icon: 'activity', count: history.length, content: <Changelog rows={history} oltId={olt.id} forOnu title={`History of ${onu.sn}`} /> },
-        ...(mayChange ? [{
+        ...(mayQuick ? [{
             key: 'manage', title: 'Manage', icon: 'shield', content: (
                 <div className="onu-tab-body">
                     <Panel title="Turn off or on">
@@ -799,7 +824,8 @@ export default function OnuPage({ olt, onu, neighbours, clients, disconnections,
                                 : <PostButton action={`${base}/disable`} preserveState onSuccess={reread} label="Disable ONU" className="button" confirm={{ title: 'Turn this ONU off?', message: `${onuName(onu.description).name || onu.sn} loses its connection until you turn the ONU on again. Its settings stay on the OLT.`, confirmLabel: 'Turn off' }} />}
                         </div>
                     </Panel>
-                    {can('danger.delete') && (
+                    {mayChange && can('danger.delete') && movePorts.length > 0 && <MoveOnu base={base} sn={onu.sn} ports={movePorts} />}
+                    {mayChange && can('danger.delete') && (
                         <Panel title="Danger zone" className="onu-danger">
                             <p className="hint">Restore defaults wipes the customer's settings. Delete removes the ONU from the OLT.</p>
                             <div className="toolbar">
@@ -815,7 +841,7 @@ export default function OnuPage({ olt, onu, neighbours, clients, disconnections,
 
     return (
         <AppLayout title={onuName(onu.description).name || `ONU ${onu.sn}`} heading={false}>
-            {can('nas.manage') && !olt.canChange && <p className="hint">Read only. To rename, restart or remove ONUs, <Link href={`/olts/${olt.id}/edit`}>turn on telnet and changes</Link> for this OLT.</p>}
+            {can('nas.manage') && !olt.canQuick && <p className="hint">Read only. To rename, restart or remove ONUs, <Link href={`/olts/${olt.id}/edit`}>allow changes</Link> for this OLT.</p>}
 
             <nav className="onu-switch" aria-label="Other ONUs">
                 <Link href="/onus"><Icon name="menu" />All ONUs</Link>
@@ -827,7 +853,7 @@ export default function OnuPage({ olt, onu, neighbours, clients, disconnections,
             <section className={`onu-hero ${status === 'online' ? 'is-online' : status === 'off' ? 'is-off' : status === 'offline' ? 'is-offline' : ''}`.trim()} aria-label="ONU at a glance">
                 <div className="onu-hero-top">
                     <div className="onu-identity">
-                        <RenameTitle description={onu.description} sn={onu.sn} base={base} mayChange={mayChange} />
+                        <RenameTitle description={onu.description} sn={onu.sn} base={base} mayChange={mayQuick} />
                         <p className="onu-where">
                             <span>ONU {onuId} on port <span className="mono">{frame}/{slot}/{port}</span> of <Link href={`/olts/${olt.id}`}>{olt.name}</Link></span>
                             <span className="mono">{onu.sn}</span>
@@ -848,7 +874,7 @@ export default function OnuPage({ olt, onu, neighbours, clients, disconnections,
                                 <button type="button" className={`button onu-live-toggle${live.auto ? ' on' : ''}`} aria-pressed={live.auto} onClick={() => live.setAuto(!live.auto)} title="Ask the OLT again every 10 seconds"><span className="onu-live-dot" aria-hidden="true" />Live</button>
                             </>
                         )}
-                        {mayChange && <PostButton action={`${base}/reboot`} preserveState onSuccess={reread} label="Reboot" className="button" disabled={off || onu.status === 'offline'} confirm={{ title: 'Restart this ONU?', message: `${onuName(onu.description).name || onu.sn} loses its connection for a minute or two.`, confirmLabel: 'Restart' }} />}
+                        {mayQuick && <PostButton action={`${base}/reboot`} preserveState onSuccess={reread} label="Reboot" className="button" disabled={off || onu.status === 'offline'} confirm={{ title: 'Restart this ONU?', message: `${onuName(onu.description).name || onu.sn} loses its connection for a minute or two.`, confirmLabel: 'Restart' }} />}
                     </div>
                 </div>
 

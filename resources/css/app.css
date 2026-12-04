@@ -2722,6 +2722,14 @@ tr.is-clickable { cursor: pointer; }
 /* --------------------------------------------------------------------------
    ONU page: device header, signal meters, 24-hour strip, fact cards
    -------------------------------------------------------------------------- */
+/* OLT edit: its two switches on one line. */
+.olt-form-switches { display: flex; flex-wrap: wrap; gap: 0 var(--sp-5); }
+/* ONU list: the bulk menu sits at the left of its row, so it opens to the right. New ONUs: saving a preset, beside Add. Moving an ONU: a port and a button. */
+.onu-filters > .list-bulk-menu > .list-menu-options { right: auto; left: 0; }
+.preset-save { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.preset-save > input { width: 14rem; }
+.onu-move > select { flex: 0 1 16rem; width: auto; min-width: 12rem; }
+
 /* OLT terminal: dark in both themes, like the console it stands for. */
 .olt-terminal {
   --term-bg: #0d1117;
@@ -3103,3 +3111,18 @@ tr.is-clickable { cursor: pointer; }
 
 .inline-edit { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .inline-edit input { flex: 1 1 180px; min-width: 0; }
+
+/* Check line on a client's page: the one answer first, what it rests on below it. */
+.line-verdict { padding: var(--sp-2) var(--sp-3); border-left: 3px solid var(--text-faint); background: var(--surface-2, transparent); border-radius: 0 var(--radius-sm, 4px) var(--radius-sm, 4px) 0; }
+.line-verdict > strong { display: block; color: var(--text-strong); font-size: var(--fs-lg); font-weight: 650; line-height: 1.3; }
+.line-verdict > p { margin: 2px 0 0; color: var(--text-muted); font-size: var(--fs-md); max-width: 70ch; }
+.line-verdict.is-good { border-left-color: var(--success-solid); }
+.line-verdict.is-warning { border-left-color: var(--warning-solid); }
+.line-verdict.is-danger { border-left-color: var(--danger-solid); }
+.line-verdict.is-danger > strong { color: var(--danger); }
+.line-checks .kv > .status { white-space: normal; text-align: right; }
+.line-actions { align-items: center; }
+.line-actions > .line-source { margin-left: auto; }
+.lan-port-state { display: inline-flex; align-items: center; gap: var(--sp-3); }
+.line-check > .panel-head { justify-content: space-between; }
+.line-checks .kv { align-items: baseline; }

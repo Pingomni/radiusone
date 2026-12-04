@@ -128,6 +128,14 @@ systemctl enable --quiet radiusone-olt-console.service
 systemctl restart radiusone-olt-console.service \
   || echo 'The OLT console service did not start: the Terminal tab uses its simpler line mode until it does (journalctl -u radiusone-olt-console).' >&2
 
+echo "== OLT SNMP traps"
+# Listens on UDP 2162 for traps from OLTs told to send them here; a trap only makes the portal read that OLT at once.
+place "$app/deploy/systemd/radiusone-olt-traps.service" /etc/systemd/system/radiusone-olt-traps.service 0644
+systemctl daemon-reload
+systemctl enable --quiet radiusone-olt-traps.service
+systemctl restart radiusone-olt-traps.service \
+  || echo 'The OLT trap receiver did not start: OLTs are still read every five minutes (journalctl -u radiusone-olt-traps).' >&2
+
 echo "== NAS diagnostics"
 command -v tcpdump >/dev/null || apt-get install -y -q --no-install-recommends tcpdump >/dev/null 2>&1 \
   || echo 'Could not install tcpdump, so the packet test will not work until you run: sudo apt install tcpdump' >&2

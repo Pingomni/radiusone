@@ -8,7 +8,7 @@ use App\Support\Db;
 use RuntimeException;
 use Throwable;
 
-/** Copies what each OLT reports into the portal, then links what it can. Only reads from the OLT. */
+/** Copies what each OLT reports into the portal, then links what it can. Only reads from the OLT (adding new ONUs by themselves is OltAutoAdd). */
 final class OltSync
 {
     public const SNMP_EVERY_SECONDS = 300;
@@ -55,23 +55,8 @@ final class OltSync
             Db::exec('UPDATE olts SET last_hw_at=NOW(),last_hw_error=? WHERE id=?', [self::message($e), $olt['id']]);
         }
         $snmpDue = $requested || self::listDue($olt['last_sync_at'], self::SNMP_EVERY_SECONDS);
-        if ($snmpDue) {
-            try {
-                $onus = HuaweiMa5800::readOnus(Olts::snmp($olt));
-                // Traffic per ONU is for its graph only: without it the list is still good.
-                try {
-                    $traffic = HuaweiMa5800::readTraffic(Olts::snmp($olt, 120.0));
-                } catch (Throwable) {
-                    $traffic = [];
-                }
-                OltMonitor::recordOnus((int) $olt['id'], $onus, $traffic);
-                self::saveOnus($olt, $onus);
-                OltMonitor::record((int) $olt['id']);
-                Db::exec('UPDATE olts SET last_sync_at=NOW(),last_sync_ok=1,last_error=NULL WHERE id=?', [$olt['id']]);
-            } catch (Throwable $e) {
-                $ok = false;
-                Db::exec('UPDATE olts SET last_sync_at=NOW(),last_sync_ok=0,last_error=? WHERE id=?', [self::message($e), $olt['id']]);
-            }
+        if ($snmpDue && !self::readList($olt)) {
+            $ok = false;
         }
         $macDue = $olt['telnet_enabled'] && ($requested || self::listDue($olt['last_mac_sync_at'], self::MAC_EVERY_SECONDS));
         if ($macDue) {
@@ -101,6 +86,32 @@ final class OltSync
             }
         }
         return $ok;
+    }
+
+    /**
+     * The ONU list of one OLT, over SNMP: at each regular read, and at once when the OLT sends a trap (OltTraps).
+     *
+     * @param  array<string, mixed>  $olt
+     */
+    public static function readList(array $olt): bool
+    {
+        try {
+            $onus = HuaweiMa5800::readOnus(Olts::snmp($olt));
+            // Traffic per ONU is for its graph only: without it the list is still good.
+            try {
+                $traffic = HuaweiMa5800::readTraffic(Olts::snmp($olt, 120.0));
+            } catch (Throwable) {
+                $traffic = [];
+            }
+            OltMonitor::recordOnus((int) $olt['id'], $onus, $traffic);
+            self::saveOnus($olt, $onus);
+            OltMonitor::record((int) $olt['id']);
+            Db::exec('UPDATE olts SET last_sync_at=NOW(),last_sync_ok=1,last_error=NULL WHERE id=?', [$olt['id']]);
+            return true;
+        } catch (Throwable $e) {
+            Db::exec('UPDATE olts SET last_sync_at=NOW(),last_sync_ok=0,last_error=? WHERE id=?', [self::message($e), $olt['id']]);
+            return false;
+        }
     }
 
     private static function listDue(mixed $last, int $every): bool

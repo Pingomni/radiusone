@@ -15,7 +15,7 @@ import AppLayout from '@/layouts/AppLayout';
 import { useCan } from '@/lib/auth';
 import type { Paginated } from '@/lib/types';
 
-type Olt = { id: number; name: string; model: string; host: string; enabled: boolean; telnet: boolean; canChange: boolean; rxWarning: number; rxCritical: number; maxOnus: number; lastSync: string | null; lastMacSync: string | null; syncRequested: boolean; error: string; macError: string };
+type Olt = { id: number; name: string; model: string; host: string; enabled: boolean; telnet: boolean; canChange: boolean; canQuick: boolean; rxWarning: number; rxCritical: number; maxOnus: number; lastSync: string | null; lastMacSync: string | null; syncRequested: boolean; error: string; macError: string };
 type Counts = { total: number; online: number; offline: number; weak: number };
 
 type Graphs = { range: string; ranges: Record<string, string>; charts: { key: string; title: string; url: string; data: ChartPayload }[] };
@@ -28,7 +28,7 @@ type Fan = { label: string; state: string; ok: boolean; speed: number | null; rp
 type Profile = { id: number; name: string; bound: number };
 type Details = {
     description: string; version: { software: string; patch: string; product: string } | null; bootedAt: string | null; power: number | null; temperature: number | null;
-    snmp: string; telnetPort: number | null; ntp: { server: string; status: string; reach: number }[]; autosave: { on: boolean | null; minutes: number | null } | null;
+    snmp: string; telnetPort: number | null; lastTrap: string | null; trapPort: number; ntp: { server: string; status: string; reach: number }[]; autosave: { on: boolean | null; minutes: number | null } | null;
     vlans: Vlan[]; lineProfiles: Profile[]; serviceProfiles: Profile[];
     dbaProfiles: { id: number; type: number; fix: number; assure: number; max: number; bound: number }[]; trafficTables: { id: number; cir: string; pir: string }[];
     read: string | null; error: string; backupAt: string | null; backupError: string;
@@ -99,16 +99,18 @@ function Ports({ hardware, olt, path, range }: { hardware: Hardware; olt: Olt; p
     const [shown, setShown] = useState<Port | null>(null);
     const [describing, setDescribing] = useState<number | null>(null);
     const mayChange = olt.canChange && can('nas.manage');
+    // Autofind and a port off or on also go over SNMP; restarting every ONU of a port is a telnet command.
+    const mayQuick = olt.canQuick && can('nas.manage');
     const actions = (p: Port) => (
         <RowActions label={`Actions for ${p.name}`}>
             <button type="button" className="link" onClick={() => setShown(shown?.id === p.id ? null : p)}>{shown?.id === p.id ? 'Hide traffic graph' : 'Traffic graph'}</button>
             {mayChange && p.kind === 'uplink' && <button type="button" className="link" onClick={() => setDescribing(p.id)}>{p.alias ? 'Edit description' : 'Add description'}</button>}
-            {mayChange && p.kind === 'pon' && (
+            {mayQuick && p.kind === 'pon' && (
                 <>
                     {p.pon?.autofind === false
                         ? <PostButton action={`${path}/ports/${p.id}/autofind-on`} label="Turn autofind on" className="link" />
                         : <PostButton action={`${path}/ports/${p.id}/autofind-off`} label="Turn autofind off" className="link" confirm={{ title: `Turn autofind off on ${p.name}?`, message: 'New ONUs plugged in on this port will no longer show under New ONUs. ONUs already added keep working.', confirmLabel: 'Turn off' }} />}
-                    <PostButton action={`${path}/ports/${p.id}/restart-onus`} label="Restart all ONUs" confirm={{ title: `Restart every ONU on ${p.name}?`, message: `${p.onus?.online ?? 0} customers on this port lose their connection for a minute or two.`, confirmLabel: 'Restart all', typeToConfirm: p.name }} />
+                    {mayChange && <PostButton action={`${path}/ports/${p.id}/restart-onus`} label="Restart all ONUs" confirm={{ title: `Restart every ONU on ${p.name}?`, message: `${p.onus?.online ?? 0} customers on this port lose their connection for a minute or two.`, confirmLabel: 'Restart all', typeToConfirm: p.name }} />}
                     {can('danger.delete') && (p.admin === false
                         ? <PostButton action={`${path}/ports/${p.id}/on`} label="Turn port on" className="link" />
                         : <PostButton action={`${path}/ports/${p.id}/off`} label="Turn port off" confirm={{ title: `Turn ${p.name} off?`, message: `Every ONU on this port (${p.onus?.total ?? 0}) is offline until you turn the port on again.`, confirmLabel: 'Turn port off', typeToConfirm: p.name }} />)}
@@ -228,7 +230,8 @@ function DetailsTab({ olt, details, hardware, path }: { olt: Olt; details: Detai
                 {row('Management address', <span className="mono">{olt.host}</span>)}
                 {row('SNMP', details.snmp)}
                 {row('Telnet', details.telnetPort === null ? 'Off' : `TCP ${details.telnetPort}`)}
-                {row('Changes from the portal', olt.canChange ? 'Allowed' : 'Off: the portal only reads')}
+                {row('SNMP traps', details.lastTrap ? <>Last received <Time value={details.lastTrap} /></> : `None received (UDP ${details.trapPort})`)}
+                {row('Changes from the portal', olt.canChange ? 'Allowed' : olt.canQuick ? 'Allowed over SNMP: restart, turn off and rename ONUs, autofind, PON ports' : 'Off: the portal only reads')}
                 {row('Running for', <>{uptime(details.bootedAt)}{details.bootedAt && <span className="hint"> (since <Time value={details.bootedAt} />)</span>}</>)}
                 {row('Power use', details.power === null ? '-' : `${details.power} W`)}
                 {row('Hottest card', details.temperature === null ? '-' : `${details.temperature} °C`)}
@@ -634,7 +637,7 @@ function OltHero({ olt, counts, hardware, details, path }: { olt: Olt; counts: C
                         {details.bootedAt && <span>up <strong>{uptime(details.bootedAt)}</strong></span>}
                         {details.temperature !== null && <span><strong>{details.temperature} °C</strong> hottest card</span>}
                         {details.power !== null && <span><strong>{details.power} W</strong></span>}
-                        <span className="onu-pending">{olt.canChange ? 'Changes allowed' : 'Read only'}</span>
+                        <span className="onu-pending">{olt.canQuick ? 'Changes allowed' : 'Read only'}</span>
                     </div>
                     {h.reasons.length > 0 && <ul className="olt-reasons">{h.reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
                 </div>
@@ -642,6 +645,7 @@ function OltHero({ olt, counts, hardware, details, path }: { olt: Olt; counts: C
                     {can('nas.manage') && <PostButton action={`${path}/sync`} label={<><Icon name="refresh" />{olt.syncRequested ? 'Read requested' : 'Read now'}</>} className="button" disabled={olt.syncRequested} />}
                     {can('nas.manage') && olt.telnet && <Link className="button primary" href={`${path}/provision`}><Icon name="plus" />New ONUs</Link>}
                     {can('nas.manage') && olt.telnet && <Link className="button" href={`${path}?tab=cli`}><Icon name="terminal" />{can('danger.delete') && olt.canChange ? 'Terminal' : 'Command line'}</Link>}
+                    {can('nas.manage') && olt.canChange && <PostButton action={`${path}/write-config`} label="Save config" className="button" confirm={{ title: `Save the configuration of ${olt.name}?`, message: 'The OLT writes its running configuration to its own storage, so the changes survive a restart of the OLT. It takes a minute or two.', confirmLabel: 'Save' }} />}
                     {can('nas.manage') && <Link className="button" href={`${path}/edit`}><Icon name="settings" />Edit</Link>}
                 </div>
             </div>

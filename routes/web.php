@@ -178,6 +178,7 @@ Route::middleware('frweb.auth')->group(function () {
         Route::get('/clients/{username}/edit', [ClientController::class, 'form']);
         Route::get('/clients/{username}/overview', [ClientController::class, 'overview']);
         Route::get('/clients/{username}/panel', [ClientController::class, 'panel']);
+        Route::get('/clients/{username}/line', [ClientController::class, 'lineCheck']);
         Route::get('/clients/{username}/usage', [ClientController::class, 'usage']);
         Route::get('/clients/{username}/traffic', [ClientController::class, 'traffic']);
         Route::get('/clients/{username}/diagnostics', [ClientController::class, 'diagnostics']);
@@ -234,6 +235,7 @@ Route::middleware('frweb.auth')->group(function () {
             Route::post('/olts/{id}/sync', [OltController::class, 'sync'])->whereNumber('id');
             Route::post('/olts/{id}/delete', [OltController::class, 'delete'])->whereNumber('id');
             Route::post('/olts/{id}/backup', [OltController::class, 'backup'])->whereNumber('id');
+            Route::post('/olts/{id}/write-config', [OltController::class, 'writeConfig'])->whereNumber('id');
             Route::get('/olts/{id}/cli', [OltController::class, 'cli'])->whereNumber('id');
             Route::post('/olts/{id}/terminal', [OltController::class, 'terminal'])->whereNumber('id');
             Route::post('/olts/{id}/console', [OltController::class, 'console'])->whereNumber('id');
@@ -245,7 +247,10 @@ Route::middleware('frweb.auth')->group(function () {
             // The only routes that change an OLT, and only for an OLT with "Allow changes from the portal" on.
             Route::get('/olts/{id}/provision', [OnuController::class, 'provision'])->whereNumber('id');
             Route::post('/olts/{id}/provision', [OnuController::class, 'add'])->whereNumber('id');
-            Route::post('/olts/{id}/onus/{onu}/{action}', [OnuController::class, 'change'])->whereNumber(['id', 'onu'])->whereIn('action', ['reboot', 'disable', 'enable', 'describe', 'wan', 'bridge', 'add-speed', 'delete', 'factory-reset']);
+            Route::post('/olts/{id}/presets', [OnuController::class, 'preset'])->whereNumber('id');
+            Route::post('/olts/{id}/presets/{preset}/delete', [OnuController::class, 'presetDelete'])->whereNumber(['id', 'preset']);
+            Route::post('/onus/bulk', [OnuController::class, 'bulk']);
+            Route::post('/olts/{id}/onus/{onu}/{action}', [OnuController::class, 'change'])->whereNumber(['id', 'onu'])->whereIn('action', ['reboot', 'disable', 'enable', 'describe', 'wan', 'bridge', 'add-speed', 'delete', 'factory-reset', 'move']);
             Route::post('/olts/{id}/onus/{onu}/{what}/{number}', [OnuController::class, 'setting'])->whereNumber(['id', 'onu', 'number'])->whereIn('what', ['service-ports', 'lan', 'lan-vlan', 'eth']);
         });
         Route::get('/olts/{id}/onus/{onu}', [OnuController::class, 'show'])->whereNumber(['id', 'onu']);

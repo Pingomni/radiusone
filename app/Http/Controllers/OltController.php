@@ -14,11 +14,14 @@ use App\Support\Db;
 use App\Support\Olt\OltChangelog;
 use App\Support\Olt\OltConsole;
 use App\Support\Olt\OltConsoleUnavailable;
+use App\Support\Olt\OltFollow;
 use App\Support\Olt\OltInventory;
 use App\Support\Olt\OltManager;
 use App\Support\Olt\OltMapper;
 use App\Support\Olt\OltMonitor;
+use App\Support\Olt\OltPresets;
 use App\Support\Olt\Olts;
+use App\Support\Olt\OltTraps;
 use App\Support\Snmp;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
@@ -60,6 +63,7 @@ final class OltController extends Controller
         return Inertia::render('olts/Form', [
             'id' => $olt ? (int) $olt['id'] : null,
             'models' => Olts::MODELS,
+            'presets' => array_map(static fn (array $p) => ['value' => (string) $p['id'], 'label' => $p['name']], $olt ? OltPresets::all((int) $olt['id']) : []),
             'authOptions' => ['none' => 'None'] + array_combine(array_keys(Snmp::AUTH_PROTOCOLS), array_map('strtoupper', array_keys(Snmp::AUTH_PROTOCOLS))),
             'privOptions' => ['none' => 'None', 'aes128' => 'AES-128', 'des' => 'DES'],
             'values' => [
@@ -70,13 +74,13 @@ final class OltController extends Controller
                 'snmp_version' => (string) ($olt['snmp_version'] ?? '2c'),
                 'snmp_port' => (string) ($olt['snmp_port'] ?? '161'),
                 'snmp_community' => '',
+                'snmp_write_community' => '',
                 'v3_user' => (string) ($olt['v3_user'] ?? ''),
                 'v3_context' => (string) ($olt['v3_context'] ?? ''),
                 'v3_auth_protocol' => (string) ($olt['v3_auth_protocol'] ?? 'sha1'),
                 'v3_auth_password' => '',
                 'v3_priv_protocol' => (string) ($olt['v3_priv_protocol'] ?? 'aes128'),
                 'v3_priv_password' => '',
-                'telnet_enabled' => (bool) ($olt['telnet_enabled'] ?? false),
                 'telnet_port' => (string) ($olt['telnet_port'] ?? '23'),
                 'telnet_user' => '',
                 'telnet_password' => '',
@@ -84,10 +88,15 @@ final class OltController extends Controller
                 'rx_warning' => (string) (float) ($olt['rx_warning'] ?? -27),
                 'rx_critical' => (string) (float) ($olt['rx_critical'] ?? -30),
                 'max_onus_per_pon' => (string) (int) ($olt['max_onus_per_pon'] ?? Olts::MAX_ONUS),
+                'min_rx_authorize' => ($olt['min_rx_authorize'] ?? null) === null ? '' : (string) (float) $olt['min_rx_authorize'],
+                'auto_preset_id' => (string) ($olt['auto_preset_id'] ?? ''),
+                'follow_block' => (bool) ($olt['follow_block'] ?? false),
+                'follow_name' => (bool) ($olt['follow_name'] ?? false),
             ],
             // Secrets go one way: the page is only told whether one is saved.
             'saved' => [
                 'snmp_community' => !empty($olt['snmp_community']),
+                'snmp_write_community' => !empty($olt['snmp_write_community']),
                 'v3_auth_password' => !empty($olt['v3_auth_password']),
                 'v3_priv_password' => !empty($olt['v3_priv_password']),
                 'telnet_user' => !empty($olt['telnet_user']),
@@ -105,15 +114,15 @@ final class OltController extends Controller
             $values = Olts::validated($this->formInput($request), $stored);
             $saved = Olts::save($stored ? (int) $id : null, $values);
         } catch (PDOException|RuntimeException $e) {
-            return $this->failKeepingInput($e, $back, ['name' => '/^Name/', 'host' => '/address|in use/', 'snmp_community' => '/community/', 'telnet_user' => '/Telnet/']);
+            return $this->failKeepingInput($e, $back, ['name' => '/^Name/', 'host' => '/address|in use/', 'snmp_write_community' => '/read-write community/', 'snmp_community' => '/community/', 'telnet_user' => '/Telnet/']);
         }
         // Reads the OLT with the new settings on the next minute.
         Db::exec('UPDATE olts SET sync_requested_at=NOW() WHERE id=? AND enabled=1', [$saved]);
-        $public = static fn (array $o) => array_intersect_key($o, array_flip(['name', 'model', 'host', 'enabled', 'snmp_version', 'snmp_port', 'telnet_enabled', 'telnet_port', 'manage_enabled', 'rx_warning', 'rx_critical', 'max_onus_per_pon']));
+        $public = static fn (array $o) => array_intersect_key($o, array_flip(['name', 'model', 'host', 'enabled', 'snmp_version', 'snmp_port', 'snmp_write_enabled', 'telnet_enabled', 'telnet_port', 'manage_enabled', 'rx_warning', 'rx_critical', 'min_rx_authorize', 'auto_preset_id', 'follow_block', 'follow_name', 'max_onus_per_pon']));
         Audit::log($stored ? 'update' : 'create', 'olt', (string) $saved, $stored ? $public($stored) : null, $public($values));
         $changed = $stored ? array_keys(array_diff_assoc(array_map('strval', $public($values)), array_map('strval', $public($stored)))) : [];
         // Secrets are not compared: a new password typed in shows as "telnet password" without its value.
-        foreach (['snmp_community' => 'SNMP community', 'telnet_user' => 'telnet user', 'telnet_password' => 'telnet password'] as $column => $label) {
+        foreach (['snmp_community' => 'SNMP community', 'snmp_write_community' => 'SNMP write community', 'telnet_user' => 'telnet user', 'telnet_password' => 'telnet password'] as $column => $label) {
             if ($stored && $values[$column] !== $stored[$column]) {
                 $changed[] = $label;
             }
@@ -191,7 +200,7 @@ final class OltController extends Controller
         return Inertia::render('olts/Show', [
             'olt' => [
                 'id' => (int) $olt['id'], 'name' => (string) $olt['name'], 'model' => Olts::MODELS[$olt['model']] ?? (string) $olt['model'], 'host' => (string) $olt['host'], 'enabled' => (bool) $olt['enabled'],
-                'telnet' => (bool) $olt['telnet_enabled'], 'canChange' => OltManager::canChange($olt), 'rxWarning' => (float) ($olt['rx_warning'] ?? -27), 'rxCritical' => (float) ($olt['rx_critical'] ?? -30), 'maxOnus' => (int) ($olt['max_onus_per_pon'] ?? Olts::MAX_ONUS), 'lastSync' => $olt['last_sync_at'], 'lastMacSync' => $olt['last_mac_sync_at'],
+                'telnet' => (bool) $olt['telnet_enabled'], 'canChange' => OltManager::canChange($olt), 'canQuick' => OltManager::canQuickChange($olt), 'rxWarning' => (float) ($olt['rx_warning'] ?? -27), 'rxCritical' => (float) ($olt['rx_critical'] ?? -30), 'maxOnus' => (int) ($olt['max_onus_per_pon'] ?? Olts::MAX_ONUS), 'lastSync' => $olt['last_sync_at'], 'lastMacSync' => $olt['last_mac_sync_at'],
                 'syncRequested' => $olt['sync_requested_at'] !== null,
                 'error' => (string) ($olt['last_error'] ?? ''), 'macError' => (string) ($olt['last_mac_error'] ?? ''),
             ],
@@ -232,8 +241,9 @@ final class OltController extends Controller
             'bootedAt' => $olt['booted_at'] ?? null,
             'power' => ($olt['power_w'] ?? null) === null ? null : (int) $olt['power_w'],
             'temperature' => $temperature === null ? null : (int) $temperature,
-            'snmp' => 'v' . $olt['snmp_version'] . ', UDP ' . $olt['snmp_port'],
+            'snmp' => 'v' . $olt['snmp_version'] . ', UDP ' . $olt['snmp_port'] . (OltManager::snmpWrite($olt) ? ', reads and changes' : ', reads only'),
             'telnetPort' => $olt['telnet_enabled'] ? (int) $olt['telnet_port'] : null,
+            'lastTrap' => $olt['last_trap_at'] ?? null, 'trapPort' => OltTraps::port(),
             'ntp' => $inventory['ntp'] ?? [],
             'autosave' => $inventory['autosave'] ?? null,
             'vlans' => array_map(static fn (array $v) => $v + [
@@ -455,6 +465,20 @@ final class OltController extends Controller
             return $this->fail($e->getMessage());
         }
         return back()->with('flash', ['type' => 'success', 'message' => 'Card ' . $board['name'] . ' in slot ' . $board['frame'] . '/' . $board['slot'] . ' is restarting. Everything on it is offline for a few minutes.']);
+    }
+
+    /** Has the OLT save its running configuration. */
+    public function writeConfig(string $id): RedirectResponse
+    {
+        $olt = Olts::find((int) $id);
+        abort_if(!$olt, 404, 'OLT not found.');
+        set_time_limit(150);
+        try {
+            OltManager::saveConfig($olt);
+        } catch (RuntimeException $e) {
+            return $this->fail($e->getMessage());
+        }
+        return back()->with('flash', ['type' => 'success', 'message' => 'The OLT is saving its configuration. It takes a minute or two.']);
     }
 
     /** Takes a copy of the configuration now. Only reads from the OLT. */
@@ -782,7 +806,12 @@ final class OltController extends Controller
     {
         $linked = OltMapper::forCustomer($customerId);
         $found = OltMapper::macEvidence()[$customerId] ?? null;
+        $olt = $linked !== null && $linked['onu'] !== null ? Olts::find((int) $linked['link']['olt_id']) : null;
         return [
+            // What may be done to the ONU from the client's page.
+            'manage' => ['quick' => $olt !== null && Auth::can('nas.manage') && OltManager::canQuickChange($olt), 'read' => $olt !== null && OltManager::canRead($olt),
+                'remove' => $olt !== null && Auth::can('nas.manage') && Auth::can('danger.delete') && OltManager::canChange($olt),
+                'offByPortal' => $olt !== null && OltFollow::offByPortal((int) $olt['id'], (string) $linked['link']['sn'])],
             'link' => $linked === null ? null : [
                 'sn' => (string) $linked['link']['sn'],
                 'olt' => (string) $linked['link']['olt_name'],

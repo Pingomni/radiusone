@@ -15,10 +15,10 @@ type Kind = 'onu' | 'ports' | 'network' | 'settings' | 'config' | 'terminal';
 
 /** What each change is called, and which group it belongs to. */
 const ACTIONS: Record<string, [string, Kind]> = {
-    onu_add: ['ONU added', 'onu'], onu_found: ['ONU added on the OLT', 'onu'], onu_delete: ['ONU removed', 'onu'], onu_gone: ['ONU removed on the OLT', 'onu'],
+    onu_add: ['ONU added', 'onu'], onu_auto_failed: ['New ONU not added automatically', 'onu'], onu_follow_failed: ['ONU could not follow its client', 'onu'], onu_found: ['ONU added on the OLT', 'onu'], onu_delete: ['ONU removed', 'onu'], onu_gone: ['ONU removed on the OLT', 'onu'],
     onu_moved: ['ONU moved on the OLT', 'onu'], onu_renamed: ['ONU renamed on the OLT', 'onu'], onu_profile: ['Profile changed on the OLT', 'onu'],
     onu_disabled: ['ONU turned off on the OLT', 'onu'], onu_enabled: ['ONU turned on on the OLT', 'onu'],
-    onu_reboot: ['ONU restarted', 'onu'], onu_disable: ['ONU turned off', 'onu'], onu_enable: ['ONU turned on', 'onu'], onu_describe: ['ONU renamed', 'onu'],
+    onu_reboot: ['ONU restarted', 'onu'], onu_move: ['ONU moved to another port', 'onu'], onu_disable: ['ONU turned off', 'onu'], onu_enable: ['ONU turned on', 'onu'], onu_describe: ['ONU renamed', 'onu'],
     onu_speed: ['Speed changed', 'onu'], onu_lan_on: ['LAN port turned on', 'onu'], onu_lan_off: ['LAN port turned off', 'onu'], onu_factory_reset: ['Factory settings restored', 'onu'],
     onu_wan: ['Internet connection set', 'onu'], onu_bridge: ['Switched to bridging', 'onu'], onu_eth_port: ['LAN port mode changed', 'onu'], onu_lan_vlan: ['LAN port VLAN changed', 'onu'],
     link_onu: ['Linked to a client', 'onu'], unlink_onu: ['Unlinked from its client', 'onu'],
@@ -30,7 +30,7 @@ const ACTIONS: Record<string, [string, Kind]> = {
     uplink_vlan_add: ['VLAN added to an uplink', 'network'], uplink_vlan_remove: ['VLAN taken off an uplink', 'network'],
     ntp_add: ['Time server added', 'network'], ntp_remove: ['Time server removed', 'network'], olt_traffic_table_add: ['Speed added', 'network'],
     create: ['OLT added to the portal', 'settings'], update: ['OLT settings changed', 'settings'],
-    config_changed: ['Configuration changed', 'config'], olt_terminal: ['Command in the terminal', 'terminal'],
+    config_changed: ['Configuration changed', 'config'], olt_save: ['Configuration saved on the OLT', 'config'], olt_terminal: ['Command in the terminal', 'terminal'],
 };
 const KINDS: Record<Kind | '', string> = { '': 'Everything', onu: 'ONUs', ports: 'PON ports and cards', network: 'VLANs, speeds and time', settings: 'OLT settings', config: 'Configuration', terminal: 'Terminal' };
 const SOURCES: Record<string, string> = { '': 'Anyone', portal: 'From the portal', olt: 'Found on the OLT', console: 'In the terminal' };
@@ -43,7 +43,12 @@ const text = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? S
 function summary(c: Change): string {
     const d = c.detail;
     switch (c.action) {
-        case 'onu_describe': case 'onu_renamed': return `"${text(d.before) || '-'}" → "${text(d.after) || '-'}"`;
+        case 'onu_describe': case 'onu_renamed': return `"${text(d.before) || '-'}" → "${text(d.after) || '-'}"${d.why ? ` (${text(d.why)})` : ''}`;
+        case 'onu_enable': case 'onu_disable': return d.why ? `${text(d.why)}: ${text(d.client)}` : '';
+        case 'onu_auto_failed': return text(d.reason);
+        case 'onu_follow_failed': return [text(d.client), text(d.reason)].filter(Boolean).join(': ');
+        case 'onu_add': return d.auto ? `by itself, with preset ${text(d.auto)}` : '';
+        case 'onu_move': return `from ${text(d.from)} to ${text(d.to)}`;
         case 'onu_moved': return `from ${text(d.from)} to ${c.position ?? ''}`;
         case 'onu_profile': return `${text(d.what)}: ${text(d.before)} → ${text(d.after)}`;
         case 'onu_found': case 'onu_gone': return [text(d.description), text(d.model)].filter(Boolean).join(' · ');

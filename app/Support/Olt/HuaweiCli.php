@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Support\Olt;
 
+use RuntimeException;
+
 /** Reads what a Huawei MA5800 prints on its command line. Nothing here talks to the OLT. */
 final class HuaweiCli
 {
@@ -506,6 +508,61 @@ final class HuaweiCli
         ksort($ports);
         $mode = $wans ? 'routing' : ($native || $tagged || $transparent ? 'bridging' : 'none');
         return ['mode' => $mode, 'wans' => $wans, 'routePolicy' => $routePolicy, 'ports' => $ports];
+    }
+
+    /**
+     * One ONU's part of the running configuration ("display current-configuration ont") as the commands that made it:
+     * its "ont add" line, its other "ont ..." lines and its service ports, each on one line (the OLT wraps long ones).
+     * Used to move an ONU. Throws, before anything is changed, for a line this cannot replay faithfully.
+     *
+     * @return array{add:string,ont:list<string>,servicePorts:list<string>}
+     */
+    public static function onuScript(string $config, int $port, int $ont): array
+    {
+        // A command starts with a space; what the OLT wrapped continues at the first column.
+        $lines = [];
+        foreach (explode("\n", str_replace("\r", '', $config)) as $line) {
+            if ($lines && $line !== '' && !preg_match('/^[\s#\[<]|^return\b/', $line)) {
+                $lines[array_key_last($lines)] .= $line;
+            } else {
+                $lines[] = $line;
+            }
+        }
+        $script = ['add' => '', 'ont' => [], 'servicePorts' => []];
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line === '' || $line === '#' || $line === 'return' || $line[0] === '[' || $line[0] === '<' || preg_match('~^interface gpon \d+/\d+$~', $line)) {
+                continue;
+            }
+            if (preg_match('/\b(password|cipher|key)\b/i', $line)) {
+                throw new RuntimeException('This ONU has a password set on the OLT (its PPPoE login), and the OLT does not give passwords back. It cannot be moved from here: remove it and add it on the new port.');
+            }
+            if (preg_match('/^ont add ' . $port . ' ' . $ont . ' sn-auth "([0-9A-F]{16})" omci ont-lineprofile-id (\d+) ont-srvprofile-id (\d+) desc "([^"]*)"$/', $line, $m)) {
+                $script['add'] = sprintf('ont add %d %d sn-auth "%s" omci ont-lineprofile-id %d ont-srvprofile-id %d desc "%s"', $port, $ont, $m[1], $m[2], $m[3], $m[4]);
+            } elseif (preg_match('/^ont [a-z-]+(?: [a-z-]+)* ' . $port . ' ' . $ont . '(?: |$)/', $line) && !str_starts_with($line, 'ont add ')) {
+                $script['ont'][] = (string) preg_replace('/\s+/', ' ', $line);
+            } elseif (preg_match('~^service-port \d+ vlan \d+ gpon \d+/\d+/' . $port . ' ont ' . $ont . ' ~', $line)) {
+                $script['servicePorts'][] = (string) preg_replace('/\s+/', ' ', $line);
+            } else {
+                throw new RuntimeException('This ONU has a setting the portal does not know how to move: "' . mb_substr($line, 0, 60) . '". Nothing was changed.');
+            }
+        }
+        if ($script['add'] === '') {
+            throw new RuntimeException('The OLT did not give this ONU\'s settings in a form the portal can move. Nothing was changed.');
+        }
+        return $script;
+    }
+
+    /** One of an ONU's "ont ..." lines, for the same ONU at another port and number. */
+    public static function onuLineAt(string $line, int $port, int $ont, int $newPort, int $newOnt): string
+    {
+        return (string) preg_replace('/^(ont [a-z-]+(?: [a-z-]+)*) ' . $port . ' ' . $ont . '(?= |$)/', '$1 ' . $newPort . ' ' . $newOnt, $line);
+    }
+
+    /** A service port line for another position, without its number: the OLT gives the new one its own. */
+    public static function servicePortAt(string $line, string $position, int $ont): string
+    {
+        return (string) preg_replace('~^service-port \d+ (vlan \d+) gpon \d+/\d+/\d+ ont \d+ ~', 'service-port $1 gpon ' . $position . ' ont ' . $ont . ' ', $line);
     }
 
     /** The OLT prints a dash for "nothing". */

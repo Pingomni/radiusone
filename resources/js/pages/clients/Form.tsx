@@ -6,6 +6,7 @@ import Icon from '@/components/Icon';
 import { LivePanel } from '@/components/LivePanel';
 import { DataTable } from '@/components/table';
 import ClientOnu, { type ClientOnuData } from '@/components/ClientOnu';
+import LineCheck, { type LineData } from '@/components/LineCheck';
 import { Tabs } from '@/components/tabs';
 import { TrafficCard, UsageCard, type UsageHistory } from '@/components/usage';
 import type { ChartPayload } from '@/components/LineChart';
@@ -41,6 +42,8 @@ type Client = {
     logs: { actor: string; action: string; entity: string; time: string }[];
     revealed: string | null;
     onu: ClientOnuData | null;
+    line: LineData | null;
+    archived: boolean;
 };
 
 function Section({ title, children }: { title: string; description?: string; icon?: string; children: ReactNode }) {
@@ -304,6 +307,7 @@ export default function ClientForm({ values, draftRestored, draftTab, canEdit, c
             key: 'overview', title: 'Overview', icon: 'dashboard',
             content: (
                 <>
+                    {client.line && <LineCheck username={client.username} initial={client.line} />}
                     <TrafficCard username={client.username} initial={client.traffic} />
                     <Panel title="Recent sessions">
                         <DataTable rows={client.sessions.slice(0, 6)} emptyText="No sessions yet." columns={sessionColumns} />
@@ -324,7 +328,7 @@ export default function ClientForm({ values, draftRestored, draftTab, canEdit, c
                 </>
             ) : <Empty>Session details appear after the client is saved and connects.</Empty>,
         },
-        ...(client?.onu ? [{ key: 'onu', title: 'ONU', icon: 'fiber', content: <ClientOnu username={client.username} data={client.onu} canLink={canEdit} /> }] : []),
+        ...(client?.onu ? [{ key: 'onu', title: 'ONU', icon: 'fiber', content: <ClientOnu username={client.username} data={client.onu} canLink={canEdit} archived={client.archived} /> }] : []),
         {
             key: 'billing', title: 'Billing', icon: 'billing', count: client ? client.billing.invoices.length : undefined,
             content: client ? (

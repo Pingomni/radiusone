@@ -8,6 +8,7 @@ use App\Http\Support\Format;
 use App\Http\Support\MonitoringData;
 use App\Http\Support\Present;
 use App\Support\Olt\OltInventory;
+use App\Support\Olt\OltMonitor;
 use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
@@ -28,7 +29,7 @@ final class AdminAlerts
         'resources' => 'Disk or memory almost full on the server',
         'jobs' => 'Background job stuck',
         'pay' => 'Online payment needs review',
-        'olt' => 'OLT problem (rogue ONU, OLT cannot be read)',
+        'olt' => 'OLT problem (PON outage, rogue ONU, OLT cannot be read)',
     ];
     /**
      * Message templates (Settings → Notifications → Admin alerts → Message templates); blank uses the default.
@@ -189,6 +190,13 @@ final class AdminAlerts
                 }
                 foreach (array_keys(OltInventory::rogueValues(OltInventory::saved($olt))) as $port) {
                     $problems['rogue:' . $olt['id'] . ':' . $port] = 'Rogue ONU on port ' . $port . ' of OLT ' . $olt['name'];
+                }
+                $names[(int) $olt['id']] = (string) $olt['name'];
+            }
+            // Open for as long as the ONUs stay offline, up to a week: after that the port counts as out of use.
+            foreach (OltMonitor::ponOutages(7 * 86400) as $outage) {
+                if (isset($names[$outage['olt_id']])) {
+                    $problems['pon:' . $outage['olt_id'] . ':' . $outage['port']] = 'OLT ' . $names[$outage['olt_id']] . ': ' . OltMonitor::outageText($outage);
                 }
             }
         }

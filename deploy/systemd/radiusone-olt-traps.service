@@ -1,0 +1,22 @@
+# RadiusOne: receives SNMP traps from the OLTs (UDP 2162; OLT_TRAP_PORT in .env changes it). A trap only makes the portal
+# read that OLT's ONU list at once; nothing is sent to an OLT. Installed and restarted by ops/radiusone-postinstall.
+[Unit]
+Description=RadiusOne OLT SNMP trap receiver
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/radiusone
+ExecStart=/usr/bin/php /opt/radiusone/artisan radiusone:olt-traps
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

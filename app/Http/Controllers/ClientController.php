@@ -9,6 +9,7 @@ use App\Http\Support\Csv;
 use App\Http\Support\Format;
 use App\Http\Support\FormDrafts;
 use App\Http\Support\Invoices;
+use App\Http\Support\LineCheck;
 use App\Http\Support\MonitoringData;
 use App\Http\Support\Present;
 use App\Support\AccessPolicy;
@@ -24,6 +25,8 @@ use App\Support\Documents;
 use App\Support\Entitlement;
 use App\Support\License;
 use App\Support\NetworkOperations;
+use App\Support\Olt\OltMapper;
+use App\Support\Olt\OltMonitor;
 use App\Support\RadiusRepository;
 use App\Support\SchemaCompatibility;
 use App\Support\SessionDisconnect;
@@ -188,6 +191,8 @@ final class ClientController extends Controller
             ], Db::select('SELECT acctstarttime, acctupdatetime, acctstoptime, acctsessiontime, framedipaddress, nasipaddress, acctinputoctets, acctoutputoctets, acctterminatecause FROM radacct WHERE ' . $in . ' ORDER BY acctstarttime DESC LIMIT 50', $ids)),
             'billing' => $this->billing($row, $invoices),
             'onu' => Auth::can('nas.view') ? OltController::clientTab((int) $row['id']) : null,
+            'line' => self::line($row),
+            'archived' => Clients::isArchived($row),
             'documents' => Auth::can('documents.view') ? array_map(static fn (array $d) => [
                 'id' => (int) $d['id'],
                 'type' => (string) $d['document_type'],
@@ -252,6 +257,33 @@ final class ClientController extends Controller
         $row = Db::row('SELECT * FROM customer_profiles WHERE username = ?', [$username]);
         abort_if(!$row, 404, 'Client not found.');
         return response()->json(Clients::overview($row))->header('Cache-Control', 'no-store');
+    }
+
+    /**
+     * Check line, from what the portal already has. A page must open even when this cannot be worked out.
+     *
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>|null
+     */
+    private static function line(array $row, bool $live = false): ?array
+    {
+        try {
+            return LineCheck::for($row, $live);
+        } catch (Throwable $e) {
+            report($e);
+            return null;
+        }
+    }
+
+    /** Check line again; ?live=1 (Check now) asks the OLT about the client's ONU. Only reads. */
+    public function lineCheck(Request $request, string $username): JsonResponse
+    {
+        $row = Db::row('SELECT * FROM customer_profiles WHERE username = ?', [$username]);
+        abort_if(!$row, 404, 'Client not found.');
+        set_time_limit(90);
+        $line = self::line($row, $request->boolean('live'));
+        abort_if($line === null, 500, 'The line could not be checked.');
+        return response()->json($line)->header('Cache-Control', 'no-store');
     }
 
     /** The client list's side panel: subscription, balance, connection and fibre signal of one client. */
@@ -486,7 +518,17 @@ final class ClientController extends Controller
             return $this->fail($e->getMessage(), '/clients');
         }
         Audit::log('archive', 'client', $username, $before);
-        return $this->ok('/clients', 'Client archived; billing and document history retained. Existing sessions are not disconnected.');
+        $done = 'Client archived; billing and document history retained. Existing sessions are not disconnected.';
+        // The ONU is still on the OLT: the client's ONU tab is where it is removed, once the device is collected.
+        try {
+            $onu = $before && Auth::can('nas.view') && OltMonitor::available() ? OltMapper::forCustomer((int) $before['id']) : null;
+        } catch (Throwable) {
+            $onu = null;
+        }
+        if ($onu !== null && $onu['onu'] !== null) {
+            return $this->ok('/clients/' . rawurlencode($username) . '/edit?tab=onu', $done . ' Its ONU ' . $onu['link']['sn'] . ' is still on ' . $onu['link']['olt_name'] . '.');
+        }
+        return $this->ok('/clients', $done);
     }
 
     /** A DHCP client's new device: the new MAC address becomes its username, everything else stays with it. */

@@ -7,17 +7,28 @@ namespace App\Support;
 use RuntimeException;
 
 /**
- * Minimal read-only SNMP client (GET, GETNEXT, GETBULK) over UDP: v1, v2c and v3 with the
- * User-based Security Model (RFC 3414; HMAC-SHA-2 per RFC 7860; AES-128 per RFC 3826).
- * Pure PHP so no php-snmp or net-snmp install is needed. It never sends SET.
+ * Minimal SNMP client (GET, GETNEXT, GETBULK, and SET through set() alone) over UDP: v1, v2c and v3 with
+ * the User-based Security Model (RFC 3414; HMAC-SHA-2 per RFC 7860; AES-128 per RFC 3826).
+ * Pure PHP so no php-snmp or net-snmp install is needed. Polling never sends SET: only a caller that
+ * names set() does (OLT changes, App\Support\Olt\HuaweiSnmpWrite).
  */
 final class Snmp
 {
     private const GET = 0xA0;
     private const GETNEXT = 0xA1;
     private const RESPONSE = 0xA2;
+    private const SET = 0xA3;
     private const GETBULK = 0xA5;
     private const REPORT = 0xA8;
+    /** What a device answers when it refuses a SET (RFC 3416 error-status). */
+    private const SET_ERRORS = [
+        1 => 'the answer would be too big', 2 => 'it has no such object', 3 => 'it does not accept this value', 4 => 'the object is read-only', 5 => 'it could not do it (general error)',
+        6 => 'this community or user may not write it', 7 => 'the value has the wrong type', 8 => 'the value has the wrong length', 9 => 'the value has the wrong encoding',
+        10 => 'it does not accept this value', 11 => 'it cannot create this entry', 12 => 'the value does not fit its current state', 13 => 'it is out of resources',
+        14 => 'it could not apply the change', 15 => 'it could not undo a partial change', 16 => 'this community or user may not write', 17 => 'the object cannot be written',
+        18 => 'the entry cannot be created in its current state',
+    ];
+
     /** Marker for noSuchObject / noSuchInstance / endOfMibView values. */
     public const MISSING = null;
 
@@ -126,6 +137,26 @@ final class Snmp
         return $result;
     }
 
+    /**
+     * Writes values in one SET request: all of them or none (the device decides). Throws SnmpError with the
+     * device's reason when it refuses, RuntimeException when it does not answer.
+     *
+     * @param  list<array{0:string,1:int|string}>  $binds  [OID, value]: an int is sent as INTEGER, a string as OCTET STRING
+     */
+    public function set(array $binds): void
+    {
+        $encoded = [];
+        foreach ($binds as [$oid, $value]) {
+            $encoded[] = [trim($oid, '.'), is_int($value) ? 0x02 : 0x04, $value];
+        }
+        try {
+            $this->request(self::SET, $encoded);
+        } catch (SnmpError $e) {
+            $status = (int) $e->getCode();
+            throw new SnmpError('The device refused the change: ' . (self::SET_ERRORS[$status] ?? 'SNMP error ' . $status) . '.', $status);
+        }
+    }
+
     /** @return array<string, mixed> every OID below $root, in device order. */
     public function walk(string $root, int $limit = 2000): array
     {
@@ -192,7 +223,7 @@ final class Snmp
                 throw new RuntimeException('SNMPv3: ' . self::reportMessage($reply['report']) . '.');
             }
             if ($reply['error'] !== 0) {
-                throw new SnmpError('SNMP error status ' . $reply['error']);
+                throw new SnmpError('SNMP error status ' . $reply['error'], (int) $reply['error']);
             }
             return $reply['binds'];
         }
@@ -275,7 +306,10 @@ final class Snmp
     {
         $varbinds = '';
         foreach ($oids as $oid) {
-            $varbinds .= self::tlv(0x30, self::encodeOid($oid) . "\x05\x00");
+            // A plain OID asks for its value; [OID, tag, value] (SET) carries one.
+            $varbinds .= is_array($oid)
+                ? self::tlv(0x30, self::encodeOid($oid[0]) . ($oid[1] === 0x02 ? self::encodeInt((int) $oid[2]) : self::tlv(0x04, (string) $oid[2])))
+                : self::tlv(0x30, self::encodeOid($oid) . "\x05\x00");
         }
         return self::tlv($type, self::encodeInt($id) . self::encodeInt($second) . self::encodeInt($third) . self::tlv(0x30, $varbinds));
     }
@@ -793,9 +827,12 @@ final class Snmp
         while ($l < strlen($list)) {
             [, $bind] = self::readTlv($list, $l);
             $b = 0;
-            $oids[] = self::decodeOid(self::readTlv($bind, $b)[1]);
+            $oids[] = $oid = self::decodeOid(self::readTlv($bind, $b)[1]);
+            [$valueTag, $raw] = self::readTlv($bind, $b);
+            $values[$oid] = self::decodeValue($valueTag, $raw);
         }
-        return ['id' => $id, 'non_repeaters' => $second, 'max_repetitions' => $third, 'oids' => $oids];
+        // values: what a SET carries (null for the reads).
+        return ['id' => $id, 'non_repeaters' => $second, 'max_repetitions' => $third, 'oids' => $oids, 'values' => $values ?? []];
     }
 }
 

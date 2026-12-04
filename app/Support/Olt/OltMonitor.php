@@ -306,11 +306,11 @@ final class OltMonitor
             }
             // An old list can't show a new outage or prove an old one has ended.
             $down = $enabled && !$failed && !$stale ? ($outages[$id] ?? []) : [];
-            foreach (array_slice($down, 0, 5) as $port => $count) {
-                $problems[] = [$name . ': PON ' . $port . ' has all ' . $count . ' ONUs offline', $href . '?status=offline'];
+            foreach (array_slice($down, 0, 5) as $outage) {
+                $problems[] = [$name . ': ' . self::outageText($outage), $href . '?status=offline'];
             }
             if (count($down) > 5) {
-                $problems[] = [$name . ': and ' . (count($down) - 5) . ' more PON ports with all ONUs offline', $href . '?status=offline'];
+                $problems[] = [$name . ': and ' . (count($down) - 5) . ' more PON ports with an outage', $href . '?status=offline'];
             }
             $boards = $boardsByOlt[$id] ?? [];
             $ports = $portsByOlt[$id] ?? [];
@@ -391,13 +391,80 @@ final class OltMonitor
         return ['cards' => $cards, 'problems' => $problems];
     }
 
-    /** @return array<int, array<string, int>> OLT id => PON port => ONUs on it, for ports that went fully offline recently */
+    /** ONUs of one PON port that went offline within this many seconds of each other went down together. */
+    private const TOGETHER_SECONDS = 600;
+
+    /**
+     * PON ports with an outage: every ONU of the port offline, or at least three that went offline within ten minutes of
+     * each other and are half or more of the ONUs that were working. Only while one of them was online in the last
+     * $seconds: a port down for longer is out of use, not an outage.
+     *
+     * @return list<array{olt_id:int,port:string,down:int,total:int,all:bool,cause:string}>
+     */
+    public static function ponOutages(int $seconds = self::OUTAGE_SECONDS): array
+    {
+        $ports = [];
+        foreach (Db::select('SELECT olt_id,frame,slot,port,status,down_cause,last_down_at,(last_online_at>=NOW()-INTERVAL ? SECOND) AS recent FROM olt_onus ORDER BY olt_id,frame,slot,port', [$seconds]) as $o) {
+            $ports[$o['olt_id'] . ' ' . $o['frame'] . '/' . $o['slot'] . '/' . $o['port']][] = $o;
+        }
+        $outages = [];
+        foreach ($ports as $key => $onus) {
+            $total = count($onus);
+            $offline = array_values(array_filter($onus, static fn (array $o) => $o['status'] === 'offline'));
+            $recent = array_values(array_filter($offline, static fn (array $o) => (int) $o['recent'] === 1));
+            $all = $total >= 2 && count($offline) === $total && $recent !== [];
+            $down = $all ? $offline : [];
+            if (!$all) {
+                // The largest group that went offline together, by the OLT's own time for each.
+                $timed = [];
+                foreach ($recent as $o) {
+                    $at = strtotime((string) $o['last_down_at']);
+                    if ($at) {
+                        $timed[] = [$at, $o];
+                    }
+                }
+                usort($timed, static fn (array $x, array $y) => $x[0] <=> $y[0]);
+                foreach ($timed as $i => [$start]) {
+                    $group = array_values(array_filter(array_slice($timed, $i), static fn (array $x) => $x[0] - $start <= self::TOGETHER_SECONDS));
+                    if (count($group) > count($down)) {
+                        $down = array_column($group, 1);
+                    }
+                }
+                $online = count(array_filter($onus, static fn (array $o) => $o['status'] === 'online'));
+                if (count($down) < 3 || count($down) < $online) {
+                    continue;
+                }
+            }
+            $causes = array_count_values(array_filter(array_map(static fn (array $o) => (string) $o['down_cause'], $down), static fn (string $c) => $c !== ''));
+            arsort($causes);
+            $cause = (string) (array_key_first($causes) ?? '');
+            [$oltId, $port] = explode(' ', $key);
+            $outages[] = ['olt_id' => (int) $oltId, 'port' => $port, 'down' => count($down), 'total' => $total, 'all' => $all, 'cause' => match (true) {
+                str_contains($cause, 'Power off') => 'power cut at the customers',
+                str_contains($cause, 'LOS') || str_starts_with($cause, 'Fibre') => 'fibre cut or unplugged (loss of signal)',
+                default => '',
+            }];
+        }
+        return $outages;
+    }
+
+    /**
+     * An outage in words, the same on Monitoring and in an alert.
+     *
+     * @param  array{port:string,down:int,total:int,all:bool,cause:string}  $outage
+     */
+    public static function outageText(array $outage): string
+    {
+        return 'PON ' . $outage['port'] . ($outage['all'] ? ' has all ' . $outage['total'] . ' ONUs offline' : ': ' . $outage['down'] . ' of ' . $outage['total'] . ' ONUs went offline together')
+            . ($outage['cause'] === '' ? '' : '. Probable cause: ' . $outage['cause']);
+    }
+
+    /** @return array<int, list<array{olt_id:int,port:string,down:int,total:int,all:bool,cause:string}>> OLT id => its PON outages */
     private static function outages(): array
     {
         $outages = [];
-        foreach (Db::select('SELECT olt_id,frame,slot,port,COUNT(*) AS n FROM olt_onus GROUP BY olt_id,frame,slot,port
-            HAVING n>=2 AND SUM(status="offline")=n AND MAX(last_online_at)>=NOW()-INTERVAL ? SECOND ORDER BY olt_id,frame,slot,port', [self::OUTAGE_SECONDS]) as $row) {
-            $outages[(int) $row['olt_id']][$row['frame'] . '/' . $row['slot'] . '/' . $row['port']] = (int) $row['n'];
+        foreach (self::ponOutages() as $outage) {
+            $outages[$outage['olt_id']][] = $outage;
         }
         return $outages;
     }
