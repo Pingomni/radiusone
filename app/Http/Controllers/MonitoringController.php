@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace App\Http\Controllers;
 
+use App\Http\Support\Csv;
 use App\Http\Support\MonitoringData;
 use App\Http\Support\Nas;
 use App\Support\Audit;
 use App\Support\Auth;
 use App\Support\Db;
+use App\Support\DeviceInventory;
 use App\Support\MicroCache;
 use App\Support\NasMonitor;
 use App\Support\NasTables;
@@ -21,6 +23,7 @@ use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
 use RuntimeException;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /** Monitoring overview, RADIUS server, live NAS monitor and history graphs (JSON for the live panels). */
 final class MonitoringController extends Controller
@@ -87,6 +90,12 @@ final class MonitoringController extends Controller
             'devices' => $view === 'problems' ? $bad : array_values(array_filter($rows, static fn (array $r) => $view === '' || $r['kind'] === $view)),
             'canAdd' => Auth::can('nas.manage'),
         ]);
+    }
+
+    /** The devices and the software they run, as a file: this server, the routers (asked over SNMP now) and the OLTs. */
+    public function inventory(): StreamedResponse
+    {
+        return Csv::download('devices-firmware-' . date('Y-m-d') . '.csv', DeviceInventory::HEADERS, DeviceInventory::rows(...), DeviceInventory::cells(...));
     }
 
     public function live(): JsonResponse

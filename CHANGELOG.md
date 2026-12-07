@@ -4,6 +4,15 @@ RadiusOne follows [semantic versioning](https://semver.org): **major** for chang
 upgrading, **minor** for new features, **patch** for fixes. The version is in the `VERSION` file and shows in
 the portal's sidebar and under Settings → System information.
 
+## 3.5.0 (2026-12-07)
+
+Devices: **Export firmware list** (Devices → All) downloads a CSV of the network's devices and the software they run, the list an auditor or a regulator asks for: name, device type, vendor, model, firmware version, end of life, address and a note.
+
+- This server: its maker and model with the BIOS version and date; RadiusOne's version, the operating system and the kernel are in the note. A server with a management controller the kernel talks to (HPE iLO, Dell iDRAC, Lenovo XClarity Controller, Supermicro BMC) gets a second row with the controller's firmware version. If that row is missing on a physical server, load the kernel's IPMI driver (`sudo modprobe ipmi_si`).
+- Routers: asked over SNMP when the file is made. A MikroTik gives its board, RouterOS and RouterBOOT versions; a Cisco its model and IOS version. A router without SNMP, or one that does not answer, is listed with the reason in the note.
+- OLTs: the software version and patch from the OLT's last inventory read.
+- **End of life** is left empty for you to fill in: a device does not say that about itself. ONUs are not in the file.
+
 ## 3.4.0 (2026-12-04)
 
 Daily work on a Huawei OLT, from the client's page and by itself. Database migrations 044 to 047. After updating, open each OLT under OLT → Edit and save it with a read-write SNMP community; until then it keeps changing over telnet as before.

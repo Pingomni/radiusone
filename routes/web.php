@@ -281,6 +281,7 @@ Route::middleware('frweb.auth')->group(function () {
         });
 
         Route::get('/devices', [MonitoringController::class, 'devices']);
+        Route::get('/devices/inventory.csv', [MonitoringController::class, 'inventory']);
         Route::get('/monitoring', [MonitoringController::class, 'index']);
         Route::get('/monitoring/live', [MonitoringController::class, 'live']);
         Route::get('/monitoring/server', [MonitoringController::class, 'server']);

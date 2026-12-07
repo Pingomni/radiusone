@@ -17,12 +17,14 @@ export default function Devices({ counts, view, devices, canAdd }: { counts: Cou
         <AppLayout
             title="Devices"
             subtitle={`${counts.router} router${counts.router === 1 ? '' : 's'} and ${counts.olt} OLT${counts.olt === 1 ? '' : 's'}.`}
-            actions={canAdd ? (
+            actions={(
                 <>
-                    <Link className="button" href="/nas/create"><Icon name="plus" />New router</Link>
-                    <Link className="button" href="/olts/create"><Icon name="plus" />New OLT</Link>
+                    {/* A file, not a page: a plain link, so the browser downloads it. */}
+                    <a className="button" href="/devices/inventory.csv" title="Name, kind, vendor, model and firmware version of this server, the routers and the OLTs"><Icon name="download" />Export firmware list</a>
+                    {canAdd && <Link className="button" href="/nas/create"><Icon name="plus" />New router</Link>}
+                    {canAdd && <Link className="button" href="/olts/create"><Icon name="plus" />New OLT</Link>}
                 </>
-            ) : undefined}
+            )}
         >
             <DeviceTabs current={view === 'problems' ? 'problems' : 'all'} counts={counts} />
             <section className="panel clients-page" aria-label="Devices">
